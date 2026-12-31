@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Collab 的内置自检。"""
+
+from __future__ import annotations
+
+from .common import *
+
+
+def _cli_entry_path() -> Path:
+    here = Path(__file__).resolve()
+    for parent in (here.parent, *here.parents):
+        entry = parent / "collab.py"
+        if entry.exists():
+            return entry
+    return here
+
+
+def run_selftest() -> dict:
+    from .model import Collab
+
+    with tempfile.TemporaryDirectory(prefix="collab-selftest-outer-") as td:
+        return Collab(Path(td) / BOARD_DIR_NAME).selftest()
+
+
+class SelfTestMixin:
+    def selftest(self) -> dict:
+        from .model import Collab
+
+        results = []
+
+        def check(name, fn):
+            try:
+                fn()
+                results.append({"name": name, "passed": True, "detail": ""})
+            except BaseException as exc:  # noqa: BLE001
+                results.append({"name": name, "passed": False, "detail": f"{type(exc).__name__}: {exc}"})
+
+        with tempfile.TemporaryDirectory(prefix="collab-selftest-") as td:
+            base = Path(td)
+            seq = {"n": 0}
+
+            def fresh(tag, agents=("agent-A", "agent-B"), config=None):
+                seq["n"] += 1
+                c = Collab(base / f"{tag}-{seq['n']}" / BOARD_DIR_NAME)
+                tokens = {}
+                for a in agents:
+                    r = c.init(agent=a)
+                    if r.get("token"):
+                        tokens[a] = r["token"]
+                if config:
+                    cfg = json.loads(c.config_path.read_text(encoding="utf-8"))
+                    cfg.update(config)
+                    c.config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+                return c, tokens
+
+            def t_init_atomic():
+                c, _ = fresh("init")
+                assert c.board_json.exists() and c.board_md.exists()
+                assert (c.root / ".credentials" / "agent-A.key").exists()
+                assert c.read_board()["tasks"] == []
+                a = c.load_agent("agent-A")
+                b = c.load_agent("agent-B")
+                assert a["session_id"] != b["session_id"]
+
+            def t_idempotent():
+                c, _ = fresh("idem")
+                t1 = c.task_create("agent-A", "幂等任务", write_files=["a.txt"], request_id="req-1")
+                t2 = c.task_create("agent-A", "幂等任务", write_files=["a.txt"], request_id="req-1")
+                assert t1["task_id"] == t2["task_id"] and t2.get("_idempotent")
+                assert len(c.read_board()["tasks"]) == 1
+
+            def t_conflict_matrix():
+                c, _ = fresh("conflict")
+                c.task_create("agent-A", "A写", write_files=["a.txt"])
+                c.task_start("agent-A", "TASK-001")
+                t2 = c.task_create("agent-B", "B写", write_files=["a.txt"])
+                try:
+                    c.task_start("agent-B", t2["task_id"])
+                    raise AssertionError("预期写-写冲突")
+                except ConflictError as exc:
+                    assert exc.exit_code == 3
+                t3 = c.task_create("agent-B", "B读", read_files=["a.txt"])
+                try:
+                    c.task_start("agent-B", t3["task_id"])
+                    raise AssertionError("预期读-写冲突")
+                except ConflictError:
+                    pass
+                c2, _ = fresh("conflict-warn", config={"read_write_conflict": "warn"})
+                c2.task_create("agent-A", "A写", write_files=["w.txt"])
+                c2.task_start("agent-A", "TASK-001")
+                t = c2.task_create("agent-B", "B读", read_files=["w.txt"])
+                c2.task_start("agent-B", t["task_id"])
+
+            def t_stale_steal_view():
+                c, _ = fresh("steal")
+                c.task_create("agent-A", "A写", write_files=["s.txt"])
+                c.task_start("agent-A", "TASK-001")
+                data = c.load_agent("agent-A")
+                data["last_heartbeat_at"] = "2020-01-01T00:00:00+08:00"
+                data["status"] = "working"
+                c.write_agent("agent-A", data)
+                t = c.task_create("agent-B", "B写", write_files=["s.txt"])
+                try:
+                    c.task_start("agent-B", t["task_id"])
+                    raise AssertionError("心跳超时应仍然阻塞")
+                except ConflictError as exc:
+                    assert "task steal" in str(exc)
+                c.task_steal("agent-B", "TASK-001", "selftest steal", force=True)
+                a = c.load_agent("agent-A")
+                assert a["current_task_id"] is None and a["current_files"] == []
+                c.task_start("agent-B", t["task_id"])
+
+            def t_offline_init():
+                c, _ = fresh("offline")
+                c.task_create("agent-A", "A写", write_files=["o.txt"])
+                c.task_start("agent-A", "TASK-001")
+                c.agent_heartbeat("agent-A", status="offline")
+                before = c.load_agent("agent-A")
+                assert not c.agent_alive("agent-A")
+                assert Collab.find_task(c.read_board(), "TASK-001")["wait_kind"] == "owner_offline"
+                c.init(agent="agent-A")
+                after = c.load_agent("agent-A")
+                assert after["status"] == "offline" and after["last_heartbeat_at"] == before["last_heartbeat_at"]
+                tb = c.task_create("agent-B", "B写", write_files=["o.txt"])
+                c.task_start("agent-B", tb["task_id"])
+
+            def t_release_soft():
+                c, _ = fresh("release")
+                with c.hold_lock("task-board", "agent-A", "probe"):
+                    shutil.rmtree(c.lock_dir / "task-board.lock")
+                assert not (c.lock_dir / "task-board.lock").exists()
+
+            def t_takeover_bounded():
+                c, _ = fresh("takeover")
+                lock = c.lock_dir / "task-board.lock"
+                lock.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(lock / "owner.json", {"lock_id": "ghost", "agent_id": "ghost", "expires_at": "2020-01-01T00:00:00+08:00"})
+                saved, calls = os.rename, {"n": 0}
+
+                def fake_rename(*a, **k):
+                    calls["n"] += 1
+                    raise PermissionError("blocked")
+
+                os.rename = fake_rename
+                start = time.monotonic()
+                try:
+                    try:
+                        with c.hold_lock("task-board", "agent-A", "probe", wait=0.3):
+                            raise AssertionError("不应获得锁")
+                    except LockTimeoutError:
+                        pass
+                finally:
+                    os.rename = saved
+                    shutil.rmtree(lock, ignore_errors=True)
+                assert time.monotonic() - start < 2.0
+                assert calls["n"] <= MAX_TAKEOVER_FAILURES
+
+            def t_lock_clean_honest():
+                c, _ = fresh("clean")
+                lock = c.lock_dir / "task-board.lock"
+                lock.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(lock / "owner.json", {"lock_id": "ghost-2", "agent_id": "ghost", "expires_at": "2020-01-01T00:00:00+08:00"})
+                saved = os.rename
+                os.rename = lambda *a, **k: (_ for _ in ()).throw(PermissionError("blocked"))
+                try:
+                    res = c.lock_clean()
+                finally:
+                    os.rename = saved
+                    shutil.rmtree(lock, ignore_errors=True)
+                assert res["cleaned"] == [] and len(res["failed"]) == 1
+
+            def t_multi_in_progress():
+                c, _ = fresh("multi")
+                c.task_create("agent-A", "t1", write_files=["m1.txt"])
+                c.task_create("agent-A", "t2", write_files=["m2.txt"])
+                c.task_start("agent-A", "TASK-001")
+                try:
+                    c.task_start("agent-A", "TASK-002")
+                    raise AssertionError("默认应禁止同 agent 多个 in_progress")
+                except ProtocolError as exc:
+                    assert "--allow-multi" in str(exc)
+                c.task_start("agent-A", "TASK-002", allow_multi=True)
+                c2, _ = fresh("noclobber")
+                c2.task_create("agent-A", "t1", write_files=["f.txt"])
+                c2.task_start("agent-A", "TASK-001")
+                c2.task_create("agent-B", "t2", write_files=["f.txt"])
+                try:
+                    c2.task_start("agent-B", "TASK-002")
+                except ConflictError:
+                    pass
+                b = c2.load_agent("agent-B")
+                assert b["current_task_id"] is None and b["current_files"] == []
+
+            def t_wait_kind_and_blocked_force():
+                c, _ = fresh("waitkind")
+                c.task_create("agent-A", "t1")
+                c.task_start("agent-A", "TASK-001")
+                c._task_set_wait_or_block("agent-A", "TASK-001", "waiting", "等用户")
+                try:
+                    c.task_start("agent-A", "TASK-001")
+                    raise AssertionError("手动等待不应直接 start")
+                except ProtocolError as exc:
+                    assert "wait_kind" in str(exc)
+                c.task_start("agent-A", "TASK-001", force=True)
+                c._task_set_wait_or_block("agent-A", "TASK-001", "blocked", "阻塞")
+                try:
+                    c.task_start("agent-A", "TASK-001")
+                    raise AssertionError("blocked 不带 --force 不应 start")
+                except ProtocolError:
+                    pass
+                c.task_start("agent-A", "TASK-001", force=True)
+
+            def t_dependency_and_propagation():
+                c, _ = fresh("dep")
+                c.task_create("agent-A", "上游", write_files=["up.txt"])
+                c.task_create("agent-B", "下游", depends_on=["TASK-001"], write_files=["down.txt"])
+                c.task_start("agent-A", "TASK-001")
+                try:
+                    c.task_start("agent-B", "TASK-002")
+                    raise AssertionError("预期依赖未满足")
+                except DependencyError as exc:
+                    assert exc.exit_code == 5
+                c.task_complete("agent-A", "TASK-001", result="done")
+                t2 = Collab.find_task(c.read_board(), "TASK-002")
+                assert t2["status"] == "pending" and t2["wait_kind"] is None
+                assert any(m.get("type") == "dependency_ready" for m in c.message_list("agent-B"))
+
+                c2, _ = fresh("dep-fail")
+                c2.task_create("agent-A", "上游", write_files=["a.txt"])
+                c2.task_create("agent-B", "下游", depends_on=["TASK-001"], write_files=["b.txt"])
+                c2.task_start("agent-A", "TASK-001")
+                try:
+                    c2.task_start("agent-B", "TASK-002")
+                except DependencyError:
+                    pass
+                c2.task_fail("agent-A", "TASK-001", "boom")
+                t2 = Collab.find_task(c2.read_board(), "TASK-002")
+                assert "failed" in (t2.get("blocked_reason") or "")
+                assert any(m.get("type") == "dependency_failed" for m in c2.message_list("agent-B"))
+
+            def t_archive_numbering_and_read():
+                c, _ = fresh("archive")
+                t1 = c.task_create("agent-A", "待归档", request_id="R1")
+                c.task_start("agent-A", t1["task_id"])
+                c.task_complete("agent-A", t1["task_id"], result="ok")
+                res = c.archive("2099-01-01", agent="agent-A")
+                assert res["archived"] == 1
+                board = c.read_board()
+                assert board["tasks"] == []
+                t2 = c.task_create("agent-A", "归档后新任务")
+                assert t2["task_id"] == "TASK-002", t2["task_id"]
+                t3 = c.task_create("agent-A", "幂等重试", request_id="R1")
+                assert t3["task_id"] == "TASK-001" and t3.get("_idempotent") and t3.get("_archived")
+                assert len(c.read_board()["tasks"]) == 1
+                # 归档的 completed 上游可被下游依赖
+                t4 = c.task_create("agent-B", "依赖已归档任务", depends_on=["TASK-001"], write_files=["z.txt"])
+                c.task_start("agent-B", t4["task_id"])
+                listing = c.archive_list()
+                assert listing["count"] == 1 and listing["tasks"][0]["task_id"] == "TASK-001"
+                archived = c.find_archived_task("TASK-001")
+                assert archived and archived.get("status") == "completed"
+
+            def t_message_wait_and_recipient():
+                c, _ = fresh("msg")
+                old = c.load_agent("agent-B")
+                old["last_heartbeat_at"] = "2020-01-01T00:00:00+08:00"
+                c.write_agent("agent-B", old)
+                try:
+                    c.message_wait("agent-B", timeout=0.15, interval=0.05)
+                    raise AssertionError("预期等待超时")
+                except WaitTimeoutError:
+                    pass
+                new = c.load_agent("agent-B")
+                assert new["last_heartbeat_at"] != "2020-01-01T00:00:00+08:00"
+                try:
+                    c.message_send("agent-A", "ghost-agent", "s", "c")
+                    raise AssertionError("未注册收件人应被拒")
+                except ProtocolError:
+                    pass
+                m1 = c.message_send("agent-A", "agent-B", "s1", "c1", request_id="msg-1")
+                m2 = c.message_send("agent-A", "agent-B", "s1", "c1", request_id="msg-1")
+                assert m1["message_id"] == m2["message_id"] and m2.get("_idempotent")
+                st = c.message_status("agent-B", m1["message_id"])
+                assert st["location"] == "inbox" and st["status"] == "unread"
+                got = c.message_wait("agent-B", timeout=0.5, interval=0.05)
+                assert got and got[0]["message_id"] == m1["message_id"]
+                c.message_read("agent-B", m1["message_id"])
+                st = c.message_status("agent-B", m1["message_id"])
+                assert st["location"] == "processed" and st["status"] == "read"
+
+            def t_prune_archive_collision():
+                c, _ = fresh("prune")
+                archive_dir = c.archive_dir / "inbox" / "agent-B"
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                sentinel = archive_dir / "MSG-001.json"
+                sentinel.write_text(json.dumps({"message_id": "MSG-001", "sentinel": True}), encoding="utf-8")
+                proc = c.inbox_dir / "agent-B" / "processed"
+                proc.mkdir(parents=True, exist_ok=True)
+                (proc / "MSG-001.json").write_text(json.dumps({
+                    "message_id": "MSG-001", "status": "read",
+                    "created_at": "2020-01-01T00:00:00+08:00", "read_at": "2020-01-01T00:00:00+08:00",
+                }), encoding="utf-8")
+                res = c.prune(inbox_days=1, agent="agent-A")
+                assert len(res["inbox_moved"]) == 1
+                assert sentinel.exists() and json.loads(sentinel.read_text(encoding="utf-8")).get("sentinel") is True
+                assert Path(res["inbox_moved"][0]).exists() and Path(res["inbox_moved"][0]) != sentinel
+
+            def _strict(c):
+                cfg = json.loads(c.config_path.read_text(encoding="utf-8"))
+                cfg["auth_mode"] = "strict"
+                c.config_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            def t_auth_missing_token():
+                c, tokens = fresh("auth-missing")
+                _strict(c)
+                try:
+                    c.verify_identity("agent-A")
+                    raise AssertionError("strict 无 token 应失败")
+                except ProtocolError:
+                    pass
+                assert c.verify_identity("agent-A", tokens["agent-A"])
+
+            def t_auth_wrong_and_deleted_key():
+                c, tokens = fresh("auth-deleted")
+                tok = tokens["agent-A"]
+                _strict(c)
+                try:
+                    c.verify_identity("agent-A", "wrong")
+                    raise AssertionError("strict 错误 token 应失败")
+                except ProtocolError:
+                    pass
+                cred = c.credential_path("agent-A")
+                cred.unlink()
+                try:
+                    c.verify_identity("agent-A")
+                    raise AssertionError("strict 删除凭证后无 token 必须 fail-closed")
+                except ProtocolError:
+                    pass
+                try:
+                    c.verify_identity("agent-A", tok)
+                    raise AssertionError("strict 删除凭证后任何 token 应失败")
+                except ProtocolError:
+                    pass
+
+            def t_auth_init_and_reset_token():
+                c, tokens = fresh("auth-reset")
+                tok = tokens["agent-A"]
+                _strict(c)
+                cred = c.credential_path("agent-A")
+                try:
+                    c.init(agent="agent-A")
+                    raise AssertionError("strict 下已注册 agent init 无 token 应失败")
+                except ProtocolError:
+                    pass
+                try:
+                    c.init(agent="agent-A", reset_token=True)
+                    raise AssertionError("reset-token 无当前 token 应失败")
+                except ProtocolError:
+                    pass
+                assert cred.read_text(encoding="utf-8").strip() == tok
+                r = c.init(agent="agent-A", reset_token=True, token=tok)
+                new_tok = r.get("token")
+                assert new_tok and new_tok != tok
+                assert cred.read_text(encoding="utf-8").strip() == new_tok
+                try:
+                    c.init(agent="agent-A", reset_token=True, token=tok)
+                    raise AssertionError("旧 token 已失效，reset 应失败")
+                except ProtocolError:
+                    pass
+                assert cred.read_text(encoding="utf-8").strip() == new_tok
+
+            def t_auth_init_keeps_offline():
+                c, tokens = fresh("auth-offline")
+                tok = tokens["agent-A"]
+                _strict(c)
+                c.task_create("agent-A", "t1", write_files=["o.txt"])
+                c.task_start("agent-A", "TASK-001")
+                c.agent_heartbeat("agent-A", status="offline")
+                before = c.load_agent("agent-A")
+                c.init(agent="agent-A", token=tok)
+                after = c.load_agent("agent-A")
+                assert after["status"] == "offline" and after["last_heartbeat_at"] == before["last_heartbeat_at"]
+
+            def t_await_and_conflict_release():
+                c, _ = fresh("await")
+                c.task_create("agent-A", "A写", write_files=["x.txt"])
+                c.task_start("agent-A", "TASK-001")
+                c.task_create("agent-B", "B写", write_files=["x.txt"])
+                try:
+                    c.task_start("agent-B", "TASK-002")
+                except ConflictError:
+                    pass
+                try:
+                    c.task_await("agent-B", "TASK-002", timeout=0.15, interval=0.05)
+                    raise AssertionError("仍冲突时 await 应超时")
+                except WaitTimeoutError:
+                    pass
+                c.task_complete("agent-A", "TASK-001", result="done")
+                released_msgs = [m for m in c.message_list("agent-B") if m.get("type") == "file_conflict_released"]
+                assert released_msgs, "冲突解除应通知等待方"
+                t = c.task_await("agent-B", "TASK-002", timeout=0.5, interval=0.05)
+                assert t["task_id"] == "TASK-002"
+                c.task_resume("agent-B", "TASK-002")
+
+            def t_assign_claim_unowned():
+                c, _ = fresh("assign")
+                t = c.task_create("agent-A", "无人任务", unassigned=True, write_files=["u.txt"])
+                try:
+                    c.task_cancel("agent-B", t["task_id"], "should fail")
+                    raise AssertionError("无主任务不应被任意 agent 取消")
+                except ProtocolError:
+                    pass
+                try:
+                    c.task_assign("agent-A", t["task_id"], "agent-B")
+                    raise AssertionError("无主任务转移需 --force 或先 claim")
+                except ProtocolError:
+                    pass
+                c.task_claim("agent-B", t["task_id"])
+                c.task_start("agent-B", t["task_id"])
+                c.task_complete("agent-B", t["task_id"], result="ok")
+                c.task_reopen("agent-B", t["task_id"], "返工")
+                assert Collab.find_task(c.read_board(), t["task_id"])["status"] == "pending"
+                try:
+                    c.task_create("agent-A", "坏编号", task_id="DUMMY")
+                    raise AssertionError("非法 task-id 应被拒")
+                except ProtocolError:
+                    pass
+
+            def t_paths_realpath():
+                ws = base / "paths"
+                (ws / "sub").mkdir(parents=True, exist_ok=True)
+                p = ws / "sub" / "x.txt"
+                p.write_text("x", encoding="utf-8")
+                a = canonical_path("./sub/../sub/x.txt", ws)
+                b = canonical_path(str(p), ws)
+                cc = canonical_path("sub/X.TXT", ws) if os.name == "nt" else b
+                assert a == b == cc
+                assert paths_overlap("a/b", "a/b/c.txt")
+
+            def t_doctor_no_side_effect():
+                c = Collab(base / "docempty" / BOARD_DIR_NAME)
+                res = c.doctor()
+                assert res["ok"] is False
+                assert not c.root.exists(), "doctor 不应创建协作目录"
+
+            def t_upward_guard():
+                parent_ws = base / "parentws"
+                Collab(parent_ws / BOARD_DIR_NAME).init(agent="agent-P", force_new=True)
+                nested = Collab(parent_ws / "sub" / BOARD_DIR_NAME)
+                try:
+                    nested.init(agent="agent-Q")
+                    raise AssertionError("应阻止在子目录静默新建任务板")
+                except ProtocolError:
+                    pass
+                nested.init(agent="agent-Q", force_new=True)
+
+            def t_cli_smoke():
+                c, _ = fresh("cli")
+                import subprocess
+                script = str(_cli_entry_path())
+                p = subprocess.run(
+                    [sys.executable, script, "--dir", str(c.root), "--json", "status"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+                )
+                assert p.returncode == 0, p.stderr
+                assert json.loads(p.stdout).get("root") == str(c.root)
+                p2 = subprocess.run(
+                    [sys.executable, script, "--dir", str(c.root), "onboard", "--agent", "agent-A", "--json"],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+                )
+                assert p2.returncode == 0 and json.loads(p2.stdout)["agent"]["agent_id"] == "agent-A"
+
+            def t_deployed_entry_from_subdir():
+                import subprocess
+                entry = _cli_entry_path()
+                pkg_src = Path(__file__).resolve().parent
+                ws = base / "deployed"
+                ws.mkdir(parents=True, exist_ok=True)
+                shutil.copy(entry, ws / "collab.py")
+                shutil.copytree(
+                    pkg_src,
+                    ws / "collab_lib",
+                    ignore=shutil.ignore_patterns("__pycache__"),
+                )
+                c = Collab(ws / BOARD_DIR_NAME)
+                c.init(agent="agent-A")
+                sub = ws / "sub"
+                sub.mkdir(exist_ok=True)
+                p = subprocess.run(
+                    [sys.executable, str(ws / "collab.py"), "--json", "status"],
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", timeout=20, cwd=str(sub),
+                )
+                assert p.returncode == 0, p.stderr
+                assert json.loads(p.stdout).get("root") == str(c.root)
+
+            for name, fn in (
+                ("init_atomic_session_id", t_init_atomic),
+                ("task_idempotent", t_idempotent),
+                ("conflict_matrix_and_warn", t_conflict_matrix),
+                ("stale_steal_clears_view", t_stale_steal_view),
+                ("offline_and_init_keeps_offline", t_offline_init),
+                ("release_failure_soft", t_release_soft),
+                ("takeover_failure_bounded", t_takeover_bounded),
+                ("lock_clean_honest", t_lock_clean_honest),
+                ("multi_in_progress_and_no_clobber", t_multi_in_progress),
+                ("wait_kind_and_blocked_force", t_wait_kind_and_blocked_force),
+                ("dependency_and_fail_propagation", t_dependency_and_propagation),
+                ("archive_numbering_idempotency_read", t_archive_numbering_and_read),
+                ("message_wait_heartbeat_recipient_status", t_message_wait_and_recipient),
+                ("prune_archive_collision", t_prune_archive_collision),
+                ("auth_strict_missing_token", t_auth_missing_token),
+                ("auth_strict_wrong_and_deleted_key", t_auth_wrong_and_deleted_key),
+                ("auth_init_reset_token_requires_current", t_auth_init_and_reset_token),
+                ("auth_init_keeps_offline", t_auth_init_keeps_offline),
+                ("await_and_conflict_release", t_await_and_conflict_release),
+                ("assign_claim_unowned_reopen", t_assign_claim_unowned),
+                ("paths_realpath", t_paths_realpath),
+                ("doctor_no_side_effect", t_doctor_no_side_effect),
+                ("upward_board_guard", t_upward_guard),
+                ("cli_smoke_json_onboard", t_cli_smoke),
+                ("deployed_entry_from_subdir", t_deployed_entry_from_subdir),
+            ):
+                check(name, fn)
+        return {
+            "ok": all(r["passed"] for r in results),
+            "passed": sum(1 for r in results if r["passed"]),
+            "total": len(results),
+            "results": results,
+        }
