@@ -1,5 +1,5 @@
 ---
-name: 多 Agent 文件通信协作协议
+name: multi-ai-collab
 description: "多 Agent 文件通信协作协议（脚本控制版）：多个 AI 会话共享同一本地工作目录时，用 collab.py 协调任务板、读写文件占用、任务依赖、心跳、消息和崩溃恢复。仅在多个 AI 会话需要共享工作目录并互相协调时使用；单会话任务、快速小任务或文件系统不共享的跨机器环境不要使用。触发词：多 Agent 协作、多 AI 协作、agent-A/agent-B 分工、共享任务板、文件冲突控制、跨会话消息通知、ai-collab-board、collab.py、多智能体文件协作。This skill should be used when multiple AI sessions collaborate in a shared local working directory; do not use it for single-session or trivial tasks."
 ---
 
