@@ -111,15 +111,25 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 - 当前没有管理员角色：任何已注册且通过鉴权的 agent 都可以执行 `archive --before`、`prune` 与 `agent remove`。确需限制时，请在部署侧约束哪些 agent 能拿到凭证，或在外层流程审核这些命令。
 - `prune --errors-max` 在 `agent-<id>.lock` 内裁剪；日志/消息归档重名自动时间戳化；日志移动记录 `logs/system.log`。
 - `agent remove --agent actor --id target [--force]`：有 in_progress 且非 force 拒绝；force 先把目标 in_progress 任务转 waiting(owner_offline)；删除目标状态文件与凭证（吊销 token），保留日志/收件箱；写日志并通知等待冲突方。
-- `doctor` 无副作用（未初始化不创建目录），无鉴权；`ok=false` 退出 1。`selftest` 27 项含 4 项鉴权用例、P0 聚合查询（`agent list`/`task next`/`inbox`/`task recover`/`onboard --auto-register`）与“复制部署后从子目录运行”回归，失败退出 1。
+- `doctor` 无副作用（未初始化不创建目录），无鉴权；`ok=false` 退出 1。`selftest` 29 项含 4 项鉴权用例、P0 聚合查询（`agent list`/`task next`/`inbox`/`task recover`/`onboard --auto-register`）、P1/P2 流程（快照/产物/漂移/交接/产物继承/`wait-next`/`board render`/`session close`/`maintenance auto`/事件）及对应 CLI 子进程接线，并含“复制部署后从子目录运行”回归，失败退出 1。
 - P0 聚合命令（`agent list`、`task next`、`inbox`、`task recover`）为只读推导：不修改任务状态、不自动 start/resume/steal/read；`onboard --auto-register` 仅在 agent 不存在时执行一次首次 `init`。恢复建议基于心跳与声明文件 mtime 的启发式判断，不能证明进程已退出，接管仍须显式 `task steal`。
 - `onboard --agent` 只读汇总：agent 状态/alive、未结束任务、全部 in_progress 占用、未读消息、警告。
+
+## 11.1 P1/P2 自动化边界
+
+- 开始快照在 `task start`/成功 `resume` 后由 CLI 最佳努力写入 `snapshots/<task>/start-NNN.json`，只覆盖任务声明的 `locked_files`+`read_files`（size/mtime/sha256，超过哈希上限只存元数据）；快照 IO 失败不影响启动结果。
+- `task complete --artifacts --handoff` 复用既有完成状态机，再做产物校验、声明范围漂移对比、交接 Markdown 与任务元数据写回；附加步骤失败只产生 `partial_failures`/警告，不回滚已完成状态。漂移**不是**操作系统级拦截，也不扫描未声明文件，不能证明“没有改别的文件”。
+- `task create --after T... [--consume-artifacts] [--inherit-reads]` 只在创建前聚合上游已登记产物/读文件到 `read_files`，依赖仍走原有 `depends_on` 校验与传播；上游产物缺失只在返回值与警告中提示。
+- `task wait-next` 是 `task next` 的阻塞轮询封装：仅在 `start/resume/claim_or_start/read_inbox`（或已有 `in_progress`）时唤醒，等待期间保活心跳；它不自动执行被建议的写操作，超时沿用退出码 5。
+- `board render` 只读任务板并在工作区根生成可重建的 `BOARD.md`；`events list` 只读 `events/*.jsonl`。事件写入为最佳努力，不作为状态来源。
+- `session close` 不引入新状态：有 `in_progress` 默认拒绝，`--force` 复用离线心跳的 `waiting(owner_offline)` 释放语义并置 `offline`；`--handoff` 只额外落一份会话摘要。
+- `maintenance auto` 默认 dry-run；`--execute` 也只编排既有 `lock clean`/`archive`/`prune`，快照与交接文件只统计、不自动删除。
 
 ## 12. 默认目录、防分叉与退出码
 
 - `default_root`：`AI_COLLAB_DIR` → `cwd/ai-collab-board`（已初始化）→ 脚本同目录 `ai-collab-board`（已初始化）→ `cwd/ai-collab-board`；解析到非当前目录 board 时 stderr 打印 `[信息] 使用协作目录`。
 - `init` 新建任务板前向上最多 3 层查找已有 `ai-collab-board/task-board.json`，发现拒绝（2）并提示 `--dir`/`--force-new`；`doctor` 报告多份任务板。
-- 退出码：`0` 成功；`1` 仅 doctor/selftest 检查失败；`2` 参数/校验/权限/身份/IO（含未捕获 `OSError` 统一捕获）；`3` 文件冲突；`4` 等锁超时或 lock clean 有失败；`5` 依赖未满足/message wait/task await 超时；`130` 中断。
+- 退出码：`0` 成功；`1` 仅 doctor/selftest 检查失败；`2` 参数/校验/权限/身份/IO（含未捕获 `OSError` 统一捕获，以及 `session close` 存在未结束 `in_progress` 且未 `--force`）；`3` 文件冲突；`4` 等锁超时或 lock clean 有失败；`5` 依赖未满足/message wait/task await/task wait-next 超时；`130` 中断。
 - `--json` 可在子命令前或后；所有叶子命令支持。
 
 ## 13. 崩溃恢复

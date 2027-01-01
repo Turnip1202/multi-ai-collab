@@ -26,7 +26,7 @@ description: "多 Agent 文件通信协作协议（脚本控制版）：多个 A
 5. **同一 agent 默认只能有一个 `in_progress` 任务**；确需并发需显式 `task start/resume --allow-multi`。启动失败（依赖/冲突）不会改写你当前正在跑的任务视图。
 6. 心跳不再是秒级硬性要求：每完成一个可观察步骤或长操作前后刷新一次；`message wait` / `task await` 阻塞期间脚本会自动保活心跳。心跳超时**不会**自动释放文件占用，只标记疑似离线并提示 `task steal`；真正离线执行 `agent heartbeat --status offline`（会释放名下 `in_progress` 占用）。`init` 不会复活 offline 的 agent，也不会刷新 offline 者心跳；恢复在线必须由本人显式 `agent heartbeat`。
 7. 任务结束必须显式调用 `task complete --result ...` / `task fail --reason ...` / `task cancel --reason ...`；上游失败/取消会刷新下游 `blocked_reason` 并发送 `dependency_failed` 通知；上游完成会自动释放 `waiting(dependency)` 下游并通知；文件占用释放会向等待冲突方发送 `file_conflict_released`。
-8. 退出码：`0` 成功；`1` 仅 `doctor` 检查失败或 `selftest` 自检失败；`2` 参数/校验/权限/身份/IO 错误；`3` 文件冲突（`waiting/file_conflict`）；`4` 等锁超时或 `lock clean` 存在失败；`5` 依赖未满足（`waiting/dependency`）或 `message wait`/`task await` 超时；`130` 中断。
+8. 退出码：`0` 成功；`1` 仅 `doctor` 检查失败或 `selftest` 自检失败；`2` 参数/校验/权限/身份/IO 错误（含 `session close` 有未结束任务且未 `--force`）；`3` 文件冲突（`waiting/file_conflict`）；`4` 等锁超时或 `lock clean` 存在失败；`5` 依赖未满足（`waiting/dependency`）或 `message wait`/`task await`/`task wait-next` 超时；`130` 中断。
 9. 遇到 `waiting/blocked` 先看 `wait_kind`：`file_conflict`（等冲突解除/协商，可 `task await` 阻塞等待）、`dependency`（等前置完成）、`owner_offline`/`stolen`（owner 下线或被接管）、`manual`/`blocked`/`external_input`（人工等待，需 `task resume` 或 `task start --force`，blocked 也支持 `--force`）。
 10. 心跳超时的任务仍占用文件，不自动放行。确认对方会话已关闭后，先 `message send` 留痕，再 `task steal --agent 自己 --task 对方任务 --reason "..."`（对方仍在线必须显式 `--force`）把对方任务转为 `waiting(stolen)`、清空对方当前任务视图并通知对方，然后重试自己的 `start`。
 11. 消息：收件人必须已注册（特殊场景才用 `--allow-unregistered`）；通知用 `message send`/`broadcast`，查收用 `message list` 或阻塞 `message wait`，处理后立即 `message read` 归档；用 `message status --agent <收件人> --message MSG-x` 查询投递/已读/归档状态。
@@ -110,7 +110,7 @@ python collab.py broadcast --agent agent-A --subject "通知" --content "..."
 ### 3. 结束、重开与下线
 
 ```powershell
-python collab.py task complete --agent agent-A --task TASK-001 --result "结果文件已生成" --notify agent-B --unblock TASK-003
+python collab.py task complete --agent agent-A --task TASK-001 --result "结果文件已生成" --notify agent-B --unblock TASK-003 --artifacts output/result.xlsx --handoff
 python collab.py task fail --agent agent-A --task TASK-001 --reason "输入格式错误" --error "缺少必填字段 amount"
 python collab.py task cancel --agent agent-A --task TASK-001 --reason "用户取消"
 python collab.py task reopen --agent agent-A --task TASK-001 --reason "返工"
@@ -118,6 +118,7 @@ python collab.py agent heartbeat --agent agent-A --status offline
 ```
 
 - `complete` 置进度 100、释放占用；自动把依赖它且前置满足的 `waiting(dependency)` 任务转 `pending` 并通知 owner；`--notify` 额外通知；`--unblock` 显式解除已声明依赖且前置满足的任务；并通知因它释放文件占用而可继续的等待方（`file_conflict_released`）。
+- `--artifacts` 登记产物并校验存在性，`--handoff` 生成交接 Markdown；完成输出与任务 JSON 带 `artifacts/drift_summary/completion_warnings/handoff_file`。漂移只对比本任务声明文件的开始快照，是事后提醒，不是文件拦截。
 - `fail`/`cancel` 刷新下游 `blocked_reason` 并发送 `dependency_failed` 通知（下游不会自动失败，可评估 `task reopen` 上游、取消或 `--force`）。
 - `task reopen` 把未归档的已结束任务重开为 `pending`（清空 result/时间戳，记录 `reopen_count`）；归档任务暂不支持 reopen。
 - `agent heartbeat --status offline` 会把名下 `in_progress` 任务转 `waiting(owner_offline)` 并通知等待冲突方；`init` 不会把 offline 改回在线。
@@ -145,6 +146,35 @@ python collab.py task recover --agent agent-A --task TASK-002
 - `task next` 的动作包括 `continue/resume/start/claim_or_start/await/wait_conflict/recover/inspect/read_inbox/wait_external/idle`，JSON 中 `command` 是可直接执行的对应命令。
 - `task recover` 综合心跳、owner 是否显式离线、声明文件最近修改时间给出 `wait_and_observe` 或 `confirm_and_steal`；**心跳超时不等于进程已死，禁止据此自动接管**，确认原会话结束后再显式 `task steal`。
 - `inbox` 只汇总；处理消息仍需 `message read`，回复仍需 `message send`。
+
+### 5. 减少来回轮询：产物继承、wait-next、看板与会话收尾
+
+```powershell
+# 下游直接声明“等 TASK-001，并把它的产物当我的读输入”
+python collab.py task create --agent agent-B --title "消费结果" --after TASK-001 --consume-artifacts
+
+# 不想反复手动 task next：阻塞到依赖解除/冲突释放/有消息（超时退出 5），唤醒后仍需显式执行返回命令
+python collab.py task wait-next --agent agent-A --timeout 600
+
+# 生成人读看板 BOARD.md（工作区根目录，可随时重建）
+python collab.py board render
+
+# 收工：有未完成 in_progress 时默认拒绝；确认要下线释放才 --force，并可留交接文件
+python collab.py session close --agent agent-A --handoff
+python collab.py session close --agent agent-A --force --handoff --reason "今天到此"
+
+# 维护先预览，确认后再执行 lock clean/archive/prune
+python collab.py maintenance auto
+python collab.py maintenance auto --execute --agent agent-A --archive-before 2026-12-01
+
+# 查看结构化事件时间线（只读）
+python collab.py events list --limit 50
+```
+
+- `task create --after` 是 `--depends-on` 的别名；`--consume-artifacts` 继承上游 `artifacts`，`--inherit-reads` 继承上游读文件；上游产物缺失只警告。
+- `task wait-next` 只负责“叫醒”，不会自动 start/resume/read；纯等外部输入的任务不会唤醒，避免空转。
+- `session close --force` 复用既有离线语义（任务转 `waiting/owner_offline`），不自动完成任务、不自动读消息。
+- `maintenance auto` 默认 dry-run，不删快照/交接文件；`events` 是最佳努力审计流，不是状态来源。
 
 ## 冲突与异常处理
 
@@ -181,7 +211,7 @@ python collab.py lock clean
 - `archive --before YYYY-MM-DD --agent <id>` 只归档严格早于该日期 00:00（不含当日）完成的 `completed/failed/cancelled` 任务，移入 `archive/<年>-Q<季>.json`，记录 `archived_at/archived_by` 与任务板 meta；任务/消息编号只增不减，request-id 幂等映射与归档依赖摘要保留。`--list/--quarter/--task` 可读归档。
 - `task-board.md` 已结束段最多渲染最近 20 条。
 - `prune` 把旧日志/旧已读消息移入 `archive/`（目标重名自动加时间戳后缀，不覆盖历史），`--errors-max` 在 agent 文件锁内裁剪 `errors`。`archive --before` 与 `prune` 需要已注册 `--agent` 并通过鉴权。
-- `doctor` 无副作用（未初始化目录不会创建目录），检查多份任务板/配置/过期锁/离线 agent；`ok=false` 退出码 1。`selftest` 在临时目录运行 27 项自检（含 4 项鉴权用例、P0 聚合查询与“复制部署后从子目录运行”回归），通过 0 / 失败 1。
+- `doctor` 无副作用（未初始化目录不会创建目录），检查多份任务板/配置/过期锁/离线 agent；`ok=false` 退出码 1。`selftest` 在临时目录运行 29 项自检（含 4 项鉴权用例、P0 聚合查询、P1/P2 流程自动化与“复制部署后从子目录运行”回归），通过 0 / 失败 1。
 
 ## 会话接入提示词模板（复制给新 AI 会话）
 
@@ -196,7 +226,7 @@ python collab.py lock clean
 - 禁止手工编辑 ai-collab-board/ 下任何文件，所有修改用 python collab.py 命令；
 - 写文件用 --write-files，读文件用 --read-files；同 agent 默认只能一个 in_progress 任务；
 - 退出码 3=文件冲突（waiting/file_conflict），5=依赖未满足或等待超时；冲突可协商/task steal/ task await；
-- 每完成可观察步骤刷新一次心跳/进度；结束用 task complete/fail/cancel；会话结束执行 agent heartbeat --status offline；
+- 每完成可观察步骤刷新一次心跳/进度；结束用 task complete/fail/cancel；会话结束执行 session close --agent <id>（有未完成任务需 --force，或先处理完）；
 - 完整规则见 .codebuddy/skills/multi-ai-collab/references/protocol.md §15。
 ```
 
@@ -208,16 +238,17 @@ python collab.py lock clean
 | 健康检查/自检/接入 | `doctor` / `selftest` / `onboard --agent A [--auto-register]` |
 | 下一步/收件箱/恢复 | `task next --agent A` / `inbox --agent A` / `task recover --agent A` / `agent list` |
 | 全局总览 | `status` / `status --json` |
-| 创建任务 | `task create --agent A --title ... --write-files ... --read-files ... [--depends-on ...] [--owner B] [--unassigned] [--request-id ...] [--start]` |
+| 创建任务 | `task create --agent A --title ... --write-files ... --read-files ... [--after T ... --consume-artifacts] [--owner B] [--unassigned] [--request-id ...] [--start]` |
 | 开始/恢复/认领/派发/接管 | `task start [--force] [--allow-multi]` / `task resume` / `task claim` / `task assign` / `task steal` |
 | 更新进度/占用/依赖 | `task progress --progress N --step ... --next-action ... [--write-files ...] [--read-files ...] [--depends-on ...]` |
-| 阻塞/等待/重开 | `task wait --reason ...` / `task block --reason ...` / `task await --timeout N` / `task reopen --reason ...` |
-| 完成/失败/取消 | `task complete --result ... [--notify ...] [--unblock ...]` / `task fail --reason ...` / `task cancel --reason ...` |
+| 阻塞/等待/重开 | `task wait --reason ...` / `task block --reason ...` / `task await --timeout N` / `task wait-next --timeout N` / `task reopen --reason ...` |
+| 完成/失败/取消 | `task complete --result ... [--artifacts ...] [--handoff] [--notify ...] [--unblock ...]` / `task fail --reason ...` / `task cancel --reason ...` |
 | 消息 | `message send` / `message list` / `message read` / `message wait --timeout N` / `message status` / `broadcast` |
-| 心跳/下线 | `agent heartbeat --agent A --status working\|idle\|waiting\|blocked\|offline ...` |
+| 心跳/下线/收尾 | `agent heartbeat --agent A --status working\|idle\|waiting\|blocked\|offline ...` / `session close --agent A [--force] [--handoff]` |
+| 看板/事件/维护 | `board render` / `events list` / `maintenance auto [--execute --agent A]` |
 | 锁与维护 | `lock list` / `lock clean` / `archive --before DATE --agent A` / `archive --list\|--task` / `prune --agent A` / `sync` |
 
-退出码：`0` 成功；`1` doctor/selftest 检查失败；`2` 参数/校验/权限/身份/IO 错误；`3` 文件冲突；`4` 等锁超时或锁清理失败；`5` 依赖未满足或等待超时；`130` 中断。
+退出码：`0` 成功；`1` doctor/selftest 检查失败；`2` 参数/校验/权限/身份/IO 错误（含 session close 未 `--force`）；`3` 文件冲突；`4` 等锁超时或锁清理失败；`5` 依赖未满足或等待（含 wait-next）超时；`130` 中断。
 
 ## 深入阅读
 

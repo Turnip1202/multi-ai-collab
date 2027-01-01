@@ -146,19 +146,23 @@ python collab.py task start --agent agent-B --task TASK-002
 
 | 你想做什么 | 命令 |
 | --- | --- |
-| 查看协作全貌 | `python collab.py status` |
-| 查看自己的接入摘要 | `python collab.py onboard --agent agent-A` |
+| 查看协作全貌 | `python collab.py status` 或 `python collab.py board render`（生成 BOARD.md） |
+| 查看自己的接入摘要 | `python collab.py onboard --agent agent-A [--auto-register]` |
+| 列出 agent / 下一步 / 未读 | `python collab.py agent list` / `task next --agent agent-A` / `inbox --agent agent-A` |
 | 列出任务 | `python collab.py task list` |
 | 认领无主任务 | `python collab.py task claim --agent agent-A --task TASK-001` |
 | 发送交接消息 | `python collab.py message send --from agent-A --to agent-B --subject "交接" --content "..."` |
-| 等待冲突或依赖解除 | `python collab.py task await --agent agent-A --task TASK-001 --timeout 300` |
-| 检查环境 / 运行自检 | `python collab.py doctor` / `python collab.py selftest` |
+| 等待冲突、依赖或新消息 | `python collab.py task await ...` 或 `python collab.py task wait-next --agent agent-A --timeout 300` |
+| 完成并登记产物/交接 | `python collab.py task complete ... --artifacts out.xlsx --handoff` |
+| 会话收尾 / 维护预览 | `python collab.py session close --agent agent-A [--force]` / `maintenance auto` |
+| 检查环境 / 运行自检 | `python collab.py doctor` / `python collab.py selftest`（29 项） |
 | 查看完整帮助 | `python collab.py --help` |
 
-任务结束请明确调用 `task complete`、`task fail` 或 `task cancel`。会话退出前标记离线：
+任务结束请明确调用 `task complete`、`task fail` 或 `task cancel`。会话退出前收尾：
 
 ```bash
-python collab.py agent heartbeat --agent agent-A --status offline
+python collab.py session close --agent agent-A          # 仍有 in_progress 时会拒绝
+python collab.py session close --agent agent-A --force  # 确认下线，任务转 waiting(owner_offline)
 ```
 
 ## 🛡️ 协作约定与边界

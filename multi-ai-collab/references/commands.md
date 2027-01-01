@@ -57,20 +57,21 @@ python collab.py [--dir <协作目录>] [--json] <主命令> [子命令] [参数
 
 | 命令 | 说明 |
 | --- | --- |
-| `task create --agent <id> --title <标题> [--description ...] [--priority low\|medium\|high\|urgent] [--write-files ...] [--locked-files ...] [--read-files ...] [--related-files ...] [--notes ...] [--next-action ...] [--task-id TASK-NNN] [--depends-on TASK...] [--owner <agent>] [--unassigned] [--request-id <键>] [--start]` | 创建 `pending` 任务。owner 默认调用者；`--owner` 派活（目标必须已注册，发送 `task_assigned` 消息）；`--unassigned` 无主任务；`--task-id` 必须匹配 `^TASK-\d+$` 且不能与现有/归档任务冲突；自动编号使用任务板 `meta.next_task_seq` 只增不减；`--request-id` 命中现有任务返回之，命中已归档任务返回归档原任务（`_archived`）；`--start` 创建后立即尝试 `task start` |
+| `task create --agent <id> --title <标题> [--description ...] [--priority low\|medium\|high\|urgent] [--write-files ...] [--locked-files ...] [--read-files ...] [--related-files ...] [--notes ...] [--next-action ...] [--task-id TASK-NNN] [--depends-on TASK...] [--after TASK...] [--consume-artifacts] [--inherit-reads] [--owner <agent>] [--unassigned] [--request-id <键>] [--start]` | 创建 `pending` 任务。`--after` 是 `--depends-on` 的语义化别名；`--consume-artifacts` 把已完成上游登记的 `artifacts` 自动并入读依赖，`--inherit-reads` 继承上游声明的读文件（当前不存在的产物只告警不阻断）；`owner` 默认调用者；`--owner` 派活（目标必须已注册，发送 `task_assigned` 消息）；`--unassigned` 无主任务；`--task-id` 必须匹配 `^TASK-\d+$` 且不能与现有/归档任务冲突；自动编号使用任务板 `meta.next_task_seq` 只增不减；`--request-id` 命中现有任务返回之，命中已归档任务返回归档原任务（`_archived`）；`--start` 创建后立即尝试 `task start` |
 | `task claim --agent <id> --task <id>` | 认领 owner 为空的任务，写入 `assign_history` |
 | `task assign --agent <actor> --task <id> --to <新owner> [--reason ...] [--force]` | 转移 owner；仅当前 owner 或 `--force` 可转移；无主任务也需 `--force`（或先 claim）；记录 `assign_history` 并通知新 owner |
 | `task steal --agent <id> --task <对方任务> --reason <文本> [--force]` | 接管 `in_progress` 任务：目标转 `waiting(stolen)`，记 system/agent 日志并通知原 owner；同时清空原 owner agent 状态中指向该任务的 `current_task_id/current_step/current_files/next_action`（若指向该任务）；对方仍在线默认拒绝，需 `--force` |
-| `task start --agent <id> --task <id> [--step ...] [--next-action ...] [--force] [--allow-multi]` | 允许 `pending`/`waiting`；`blocked` 需要 `--force`；`waiting(manual/blocked/external_input)` 需要 `--force`。默认禁止同一 agent 已有其他 `in_progress` 任务（`--allow-multi` 放开）。检查依赖（→5，`wait_kind=dependency`）与读写冲突（→3，`wait_kind=file_conflict`）。失败时只更新 `last_completed_action`，**不改写** agent 当前任务视图 |
+| `task start --agent <id> --task <id> [--step ...] [--next-action ...] [--force] [--allow-multi]` | 允许 `pending`/`waiting`；`blocked` 需要 `--force`；`waiting(manual/blocked/external_input)` 需要 `--force`。默认禁止同一 agent 已有其他 `in_progress` 任务（`--allow-multi` 放开）。检查依赖（→5，`wait_kind=dependency`）与读写冲突（→3，`wait_kind=file_conflict`）。失败时只更新 `last_completed_action`，**不改写** agent 当前任务视图。成功后自动写一份开始快照到 `snapshots/<task>/start-NNN.json`（仅记录声明文件的 size/mtime/sha256，大文件跳过哈希） |
 | `task progress --agent <id> --task <id> [--progress 0-100] [--step ...] [--next-action ...] [--write-files ...] [--locked-files ...] [--read-files ...] [--related-files ...] [--notes ...] [--depends-on ...]` | owner 更新 `in_progress/waiting/blocked` 任务；占用/读依赖/依赖为替换语义并重查冲突与环；冲突返回 3 且不修改；占用减少导致冲突解除时通知等待方 |
 | `task wait --agent <id> --task <id> --reason <文本> [--kind manual\|external_input]` | 转为 `waiting`，默认 `wait_kind=manual` |
 | `task block --agent <id> --task <id> --reason <文本> [--kind manual\|external_input]` | 转为 `blocked`，默认 `wait_kind=blocked` |
-| `task resume --agent <id> --task <id> [--force] [--allow-multi]` | `waiting/blocked` → `in_progress`；重查依赖（→5）与文件冲突（→3）；默认同样限制单 agent 多 `in_progress`；失败不改写当前任务视图 |
-| `task complete --agent <id> --task <id> [--result ...] [--notify <agent...>] [--unblock <TASK...>]` | 结束为 `completed`，释放占用。自动把依赖它且前置全满足的 `waiting(dependency)` 转 `pending` 并通知 owner；`--unblock` 显式解除声明依赖它且前置满足的任务；`--notify` 额外通知；向因释放占用而解除冲突的任务 owner 发送 `file_conflict_released` |
+| `task resume --agent <id> --task <id> [--force] [--allow-multi]` | `waiting/blocked` → `in_progress`；重查依赖（→5）与文件冲突（→3）；默认同样限制单 agent 多 `in_progress`；失败不改写当前任务视图；成功后追加一份 `trigger=resume` 开始快照 |
+| `task complete --agent <id> --task <id> [--result ...] [--notify <agent...>] [--unblock <TASK...>] [--artifacts <路径...>] [--handoff] [--json]` | 结束为 `completed`，释放占用。自动把依赖它且前置全满足的 `waiting(dependency)` 转 `pending` 并通知 owner；`--unblock` 显式解除声明依赖它且前置满足的任务；`--notify` 额外通知；向因释放占用而解除冲突的任务 owner 发送 `file_conflict_released`。`--artifacts` 登记产物（含 size/sha256/是否存在，缺失只产生 `completion_warnings` 不阻断完成）；完成后对照最近开始快照计算**声明范围内**的漂移（写入变化、读依赖被改、缺失产物），写回任务 `artifacts/drift_summary/completion_warnings`；`--handoff` 额外生成 `handoffs/<task>.md`（结果、产物、变化、未结束下游、警告）。漂移是事后审计，不是文件拦截，也不扫描未声明文件 |
 | `task fail --agent <id> --task <id> --reason ... [--error ...]` | → `failed`；刷新依赖它的下游 `blocked_reason` 并发送 `dependency_failed`；通知冲突等待方 |
 | `task cancel --agent <id> --task <id> --reason ...` | 未结束任务 → `cancelled`；同样刷新下游原因、发送 `dependency_failed` 与冲突解除通知 |
 | `task reopen --agent <id> --task <id> [--reason ...]` | 把任务板内已结束任务重开为 `pending`（清空 result/时间戳、进度 0、`reopen_count += 1`）；归档任务暂不支持 |
 | `task await --agent <id> --task <id> [--timeout 秒，默认 300] [--interval 秒，默认 1.0] [--json]` | 阻塞等待任务满足依赖且无阻塞文件冲突；就绪返回 0 并输出任务（不自动 start）；超时返回 5；等待期间自动刷新本人心跳 |
+| `task wait-next --agent <id> [--timeout 秒，默认 300] [--interval 秒，默认 1.0] [--json]` | 面向“忙等”的聚合等待：轮询 `task next`，在出现可启动/可恢复任务（依赖解除、冲突释放、无主可认领）或未读消息时立即返回 `woke_up_reason/action/command`；已有 `in_progress` 时以 `already_running` 立即返回；纯 `await/等待外部输入` 不唤醒，超时退出 5；等待期间自动刷新心跳。**唤醒不等于自动执行**，仍需 AI 按返回命令显式 start/resume/read |
 | `task list [--status ...] [--owner ...] [--json]` | 列出任务板内任务 |
 | `task next --agent <id> [--limit N] [--include-blocked] [--json]` | **只读建议**：综合当前任务、依赖、文件冲突、未读消息，返回 `recommendation.action/command` 与候选列表；不会自动 claim/start/resume |
 | `task recover --agent <id> [--task <id>] [--stale-after 秒] [--json]` | **只读恢复建议**：检查 `in_progress` 任务的 owner 心跳、显式离线状态与声明文件最近活动时间，给出 `owner_active/wait_and_observe/confirm_and_steal/review_and_steal/self_running` 建议和确认后的 `task steal` 命令；**不自动接管、不释放占用** |
@@ -117,6 +118,15 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 | --- | --- |
 | `onboard --agent <id> [--name <名称>] --auto-register [--json]` | agent 不存在时先完成首次注册（返回一次性 `token`），再输出接入摘要与 `next_action`；已存在则不注册、不复活 offline，`created=false` 且不返回 token。仅适合本地单人单任务板；多人共享仍应显式 `init` 并保管 token |
 
+## 看板、会话收尾与自动维护
+
+| 命令 | 说明 |
+| --- | --- |
+| `board render [--output <相对工作区路径>] [--json]` | 只读聚合 `status`，在**工作区根目录**生成 `BOARD.md`（agent 在线状态、未结束任务、阻塞/过期锁、最近完成）；默认路径 `<workspace>/BOARD.md`，可用 `--output` 覆盖；文件可随时重建，勿手工编辑 |
+| `session close --agent <id> [--force] [--handoff] [--reason ...] [--json]` | 会话收尾。仍有 `in_progress` 任务时默认拒绝（退出 2）并列出任务；`--force` 才把它们按既有心跳离线语义转 `waiting(owner_offline)` 并置 agent `offline`；`--handoff` 额外生成 `handoffs/session-<agent>-<时间戳>.md`（未结束任务、阻塞原因、未读数）；不自动完成任务、不自动读消息 |
+| `maintenance auto [--agent <id>] [--execute] [--archive-before YYYY-MM-DD] [--logs-days 30] [--inbox-days 30] [--errors-max 50] [--snapshot-days 90] [--json]` | 默认 **dry-run 只出计划**：过期锁、满足日期的可归档任务、超期日志/已读消息数量，以及仅报告不删除的旧快照目录数。`--execute` 且提供 `--agent` 后才依次调用既有 `lock clean`/`archive`/`prune`；不做快照/交接文件的自动删除 |
+| `events list [--limit N] [--type <event_type>] [--json]` | 只读查看 `events/YYYY-MM-DD.jsonl` 结构化事件（`task_created/task_completed/session_closed/maintenance_executed` 等）；事件写入是最佳努力，失败不影响主流程 |
+
 ## 维护与管理命令
 
 | 命令 | 说明 |
@@ -131,7 +141,7 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 | `prune --agent <已注册agent> [--logs-days N] [--inbox-days N] [--errors-max N] [--json]` | 鉴权；至少一项。旧日志、旧已读消息移动到 `archive/`（同名目标自动追加时间戳不覆盖）；`--errors-max` 在 `agent-<id>.lock` 内裁剪每个 agent 的 `errors` |
 | `broadcast --agent <id> --subject ... --content ... [--type ...] [--task ...] [--json]` | 向除自己外所有已注册 agent 逐个 `message send`；返回 `{sent, failed}` |
 | `doctor [--json]` | 检查 Python、目录可写性（未初始化时只检查父目录，**不创建目录**）、config 合法性、多份任务板、过期锁、心跳超时 agent；`ok=false` 退出 1 |
-| `selftest [--json]` | 临时目录运行 27 项测试：锁/接管上限/释放容错/冲突矩阵 warn/单 agent 多任务守卫/steal 清视图/offline 与 init/依赖完成与失败传播/归档编号与幂等/消息等待心跳与收件人校验与状态/await 冲突解除/鉴权 4 项/路径/doctor 无副作用/向上分叉保护/CLI 冒烟/复制部署后子目录运行/P0 聚合查询（agent list、task next、inbox、recover、onboard 自动注册）及其 CLI 接线 |
+| `selftest [--json]` | 临时目录运行 29 项测试：锁/接管上限/释放容错/冲突矩阵 warn/单 agent 多任务守卫/steal 清视图/offline 与 init/依赖完成与失败传播/归档编号与幂等/消息等待心跳与收件人校验与状态/await 冲突解除/鉴权 4 项/路径/doctor 无副作用/向上分叉保护/CLI 冒烟/复制部署后子目录运行/P0 聚合查询（agent list、task next、inbox、recover、onboard 自动注册）及其 CLI 接线/P1 流程（开始快照、产物与漂移、交接文件、`--after/--consume-artifacts`、wait-next 唤醒、board render）/P2（session close 保护与强制收尾、maintenance auto 预览与执行、事件时间线）及对应 CLI 子进程接线 |
 
 `task-board.md`“已结束”段最多渲染最近 20 条。
 
@@ -173,10 +183,16 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
     ├── archive/logs/  archive/inbox/<agent>/
     ├── agents/<agent_id>.json
     ├── logs/<agent_id>.log  logs/system.log
+    ├── snapshots/<TASK-id>/start-NNN.json   # 开始快照（声明文件 size/mtime/sha256）
+    ├── handoffs/<TASK-id>.md  handoffs/session-<agent>-<时间戳>.md
+    ├── events/YYYY-MM-DD.jsonl           # 结构化事件（最佳努力追加）
     └── inbox/<agent_id>/MSG-001.json  processed/MSG-001.json  .seq
 ```
 
+工作区根目录（`ai-collab-board/` 的父目录）另由 `board render` 生成可重建的 `BOARD.md`。
+
 - `task-board.json` 新增 `meta`：`next_task_seq`（只增不减）、`request_index`（request-id → task_id，跨归档保留）、`archived_tasks`（task_id → {status,title,owner,finished_at,archived_at,archived_by,archive_file}，上限 2000）。
 - 任务字段新增：`read_files`、`wait_kind`、`depends_on`、`assign_history`、`request_id`；归档任务附带 `archived_at`、`archived_by`；重开任务有 `reopen_count`、`reopened_at`。
+- P1/P2 任务附加字段：`artifacts`（`{path,size,sha256,exists,registered_at}`）、`snapshot_refs`、`drift_summary`、`completion_warnings`、`handoff_file`。均为辅助审计元数据，不参与冲突矩阵与状态机迁移。
 - 消息新增 `request_id`；收件箱 `.seq` 持久化下一个消息序号。
 - agent 文件在 `agent-<id>.lock` 锁内读-改-写，避免并发覆盖心跳/字段。
