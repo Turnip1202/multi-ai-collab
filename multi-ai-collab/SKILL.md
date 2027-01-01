@@ -159,6 +159,9 @@ python collab.py task wait-next --agent agent-A --timeout 600
 # 生成人读看板 BOARD.md（工作区根目录，可随时重建）
 python collab.py board render
 
+# 或启动本地 Web 控制台（浏览器看任务/消息/事件，并可点按钮流转任务）
+python collab.py web --port 8765      # 默认仅 127.0.0.1；strict 模式页面需填 token
+
 # 收工：有未完成 in_progress 时默认拒绝；确认要下线释放才 --force，并可留交接文件
 python collab.py session close --agent agent-A --handoff
 python collab.py session close --agent agent-A --force --handoff --reason "今天到此"
@@ -211,7 +214,7 @@ python collab.py lock clean
 - `archive --before YYYY-MM-DD --agent <id>` 只归档严格早于该日期 00:00（不含当日）完成的 `completed/failed/cancelled` 任务，移入 `archive/<年>-Q<季>.json`，记录 `archived_at/archived_by` 与任务板 meta；任务/消息编号只增不减，request-id 幂等映射与归档依赖摘要保留。`--list/--quarter/--task` 可读归档。
 - `task-board.md` 已结束段最多渲染最近 20 条。
 - `prune` 把旧日志/旧已读消息移入 `archive/`（目标重名自动加时间戳后缀，不覆盖历史），`--errors-max` 在 agent 文件锁内裁剪 `errors`。`archive --before` 与 `prune` 需要已注册 `--agent` 并通过鉴权。
-- `doctor` 无副作用（未初始化目录不会创建目录），检查多份任务板/配置/过期锁/离线 agent；`ok=false` 退出码 1。`selftest` 在临时目录运行 29 项自检（含 4 项鉴权用例、P0 聚合查询、P1/P2 流程自动化与“复制部署后从子目录运行”回归），通过 0 / 失败 1。
+- `doctor` 无副作用（未初始化目录不会创建目录），检查多份任务板/配置/过期锁/离线 agent；`ok=false` 退出码 1。`selftest` 在临时目录运行 30 项自检（含鉴权、P0/P1/P2 流程、Web API 与“复制部署后从子目录运行”回归），通过 0 / 失败 1。
 
 ## 会话接入提示词模板（复制给新 AI 会话）
 
@@ -246,6 +249,7 @@ python collab.py lock clean
 | 消息 | `message send` / `message list` / `message read` / `message wait --timeout N` / `message status` / `broadcast` |
 | 心跳/下线/收尾 | `agent heartbeat --agent A --status working\|idle\|waiting\|blocked\|offline ...` / `session close --agent A [--force] [--handoff]` |
 | 看板/事件/维护 | `board render` / `events list` / `maintenance auto [--execute --agent A]` |
+| Web 控制台 | `web [--host 127.0.0.1] [--port 8765] [--no-open]` |
 | 锁与维护 | `lock list` / `lock clean` / `archive --before DATE --agent A` / `archive --list\|--task` / `prune --agent A` / `sync` |
 
 退出码：`0` 成功；`1` doctor/selftest 检查失败；`2` 参数/校验/权限/身份/IO 错误（含 session close 未 `--force`）；`3` 文件冲突；`4` 等锁超时或锁清理失败；`5` 依赖未满足或等待（含 wait-next）超时；`130` 中断。

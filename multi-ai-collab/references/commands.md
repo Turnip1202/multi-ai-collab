@@ -118,6 +118,17 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 | --- | --- |
 | `onboard --agent <id> [--name <名称>] --auto-register [--json]` | agent 不存在时先完成首次注册（返回一次性 `token`），再输出接入摘要与 `next_action`；已存在则不注册、不复活 offline，`created=false` 且不返回 token。仅适合本地单人单任务板；多人共享仍应显式 `init` 并保管 token |
 
+## Web 控制台
+
+| 命令 | 说明 |
+| --- | --- |
+| `web [--host 127.0.0.1] [--port 8765] [--no-open]` | 启动零依赖本地 Web 控制台并自动打开浏览器。页面提供只读总览（任务/agent/锁/未读/事件/维护预览）与任务流转操作（创建、开始、恢复、认领、接管、完成并登记产物、失败、取消、等待/阻塞、发消息、标记已读、会话收尾、生成 BOARD.md）。写操作在页面填写 agent 与 token，后端逐请求调用 `verify_identity`；`strict` 模式必须提供有效 token。仅绑定回环地址；`--host 0.0.0.0` 会暴露到局域网并打印警告。不提供 archive/prune 执行、agent 删除、token 重置。 |
+
+HTTP 接口（仅供本页面使用，不保证跨版本稳定）：
+
+- `GET /api/overview`、`/api/inbox?agent=`、`/api/events`、`/api/maintenance-plan`：只读。
+- `POST /api/action`：JSON `{agent, token, action, payload}`；`action` 只能取后端白名单（如 `task_create/task_start/task_complete/message_send/session_close/board_render` 等），不做任意方法反射。错误返回 `{ok:false,error,exit_code}`，HTTP 状态沿用退出码语义（参数/鉴权 400、冲突/依赖 409、锁 423）。
+
 ## 看板、会话收尾与自动维护
 
 | 命令 | 说明 |
@@ -141,7 +152,7 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 | `prune --agent <已注册agent> [--logs-days N] [--inbox-days N] [--errors-max N] [--json]` | 鉴权；至少一项。旧日志、旧已读消息移动到 `archive/`（同名目标自动追加时间戳不覆盖）；`--errors-max` 在 `agent-<id>.lock` 内裁剪每个 agent 的 `errors` |
 | `broadcast --agent <id> --subject ... --content ... [--type ...] [--task ...] [--json]` | 向除自己外所有已注册 agent 逐个 `message send`；返回 `{sent, failed}` |
 | `doctor [--json]` | 检查 Python、目录可写性（未初始化时只检查父目录，**不创建目录**）、config 合法性、多份任务板、过期锁、心跳超时 agent；`ok=false` 退出 1 |
-| `selftest [--json]` | 临时目录运行 29 项测试：锁/接管上限/释放容错/冲突矩阵 warn/单 agent 多任务守卫/steal 清视图/offline 与 init/依赖完成与失败传播/归档编号与幂等/消息等待心跳与收件人校验与状态/await 冲突解除/鉴权 4 项/路径/doctor 无副作用/向上分叉保护/CLI 冒烟/复制部署后子目录运行/P0 聚合查询（agent list、task next、inbox、recover、onboard 自动注册）及其 CLI 接线/P1 流程（开始快照、产物与漂移、交接文件、`--after/--consume-artifacts`、wait-next 唤醒、board render）/P2（session close 保护与强制收尾、maintenance auto 预览与执行、事件时间线）及对应 CLI 子进程接线 |
+| `selftest [--json]` | 临时目录运行 30 项测试：锁/接管上限/释放容错/冲突矩阵 warn/单 agent 多任务守卫/steal 清视图/offline 与 init/依赖完成与失败传播/归档编号与幂等/消息等待心跳与收件人校验与状态/await 冲突解除/鉴权 4 项/路径/doctor 无副作用/向上分叉保护/CLI 冒烟/复制部署后子目录运行/P0 聚合查询/P1/P2 流程（快照、产物漂移、交接、继承、wait-next、board、session、维护、事件）/Web 控制台 API（首页、只读接口、动作白名单、完整任务流转、strict 鉴权）及 CLI 子进程接线 |
 
 `task-board.md`“已结束”段最多渲染最近 20 条。
 

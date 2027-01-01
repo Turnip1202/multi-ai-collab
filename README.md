@@ -155,7 +155,8 @@ python collab.py task start --agent agent-B --task TASK-002
 | 等待冲突、依赖或新消息 | `python collab.py task await ...` 或 `python collab.py task wait-next --agent agent-A --timeout 300` |
 | 完成并登记产物/交接 | `python collab.py task complete ... --artifacts out.xlsx --handoff` |
 | 会话收尾 / 维护预览 | `python collab.py session close --agent agent-A [--force]` / `maintenance auto` |
-| 检查环境 / 运行自检 | `python collab.py doctor` / `python collab.py selftest`（29 项） |
+| 浏览器控制台 | `python collab.py web`（默认 http://127.0.0.1:8765 ，可看可操作） |
+| 检查环境 / 运行自检 | `python collab.py doctor` / `python collab.py selftest`（30 项） |
 | 查看完整帮助 | `python collab.py --help` |
 
 任务结束请明确调用 `task complete`、`task fail` 或 `task cancel`。会话退出前收尾：

@@ -111,7 +111,7 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 - 当前没有管理员角色：任何已注册且通过鉴权的 agent 都可以执行 `archive --before`、`prune` 与 `agent remove`。确需限制时，请在部署侧约束哪些 agent 能拿到凭证，或在外层流程审核这些命令。
 - `prune --errors-max` 在 `agent-<id>.lock` 内裁剪；日志/消息归档重名自动时间戳化；日志移动记录 `logs/system.log`。
 - `agent remove --agent actor --id target [--force]`：有 in_progress 且非 force 拒绝；force 先把目标 in_progress 任务转 waiting(owner_offline)；删除目标状态文件与凭证（吊销 token），保留日志/收件箱；写日志并通知等待冲突方。
-- `doctor` 无副作用（未初始化不创建目录），无鉴权；`ok=false` 退出 1。`selftest` 29 项含 4 项鉴权用例、P0 聚合查询（`agent list`/`task next`/`inbox`/`task recover`/`onboard --auto-register`）、P1/P2 流程（快照/产物/漂移/交接/产物继承/`wait-next`/`board render`/`session close`/`maintenance auto`/事件）及对应 CLI 子进程接线，并含“复制部署后从子目录运行”回归，失败退出 1。
+- `doctor` 无副作用（未初始化不创建目录），无鉴权；`ok=false` 退出 1。`selftest` 30 项含 4 项鉴权用例、P0 聚合查询、P1/P2 流程、Web 控制台 API（含 strict 下无/错 token 拒绝）及“复制部署后从子目录运行”回归，失败退出 1。
 - P0 聚合命令（`agent list`、`task next`、`inbox`、`task recover`）为只读推导：不修改任务状态、不自动 start/resume/steal/read；`onboard --auto-register` 仅在 agent 不存在时执行一次首次 `init`。恢复建议基于心跳与声明文件 mtime 的启发式判断，不能证明进程已退出，接管仍须显式 `task steal`。
 - `onboard --agent` 只读汇总：agent 状态/alive、未结束任务、全部 in_progress 占用、未读消息、警告。
 
@@ -124,6 +124,13 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 - `board render` 只读任务板并在工作区根生成可重建的 `BOARD.md`；`events list` 只读 `events/*.jsonl`。事件写入为最佳努力，不作为状态来源。
 - `session close` 不引入新状态：有 `in_progress` 默认拒绝，`--force` 复用离线心跳的 `waiting(owner_offline)` 释放语义并置 `offline`；`--handoff` 只额外落一份会话摘要。
 - `maintenance auto` 默认 dry-run；`--execute` 也只编排既有 `lock clean`/`archive`/`prune`，快照与交接文件只统计、不自动删除。
+
+## 11.2 Web 控制台边界
+
+- `web` 启动标准库实现的本地 HTTP 服务，默认绑定 `127.0.0.1:8765`；只读 GET 不鉴权（与 CLI 只读命令一致），所有 `POST /api/action` 都必须带 `agent/token` 并调用 `verify_identity`，业务校验、owner 校验、锁与状态机全部复用 Collab 方法。
+- 服务端只允许显式动作白名单，不把请求字段映射为任意方法调用；不开放 archive/prune 执行、`agent remove`、token 重置、`--force-new` 等高风险操作。
+- 不提供公网鉴权体系、多用户权限或 HTTPS；`--host 0.0.0.0` 等于把无加密控制台暴露到所在网络，仅应在可信网络并启用 `auth_mode=strict` 时使用。token 保存在浏览器 localStorage，仅发往该源。
+- 页面是轮询刷新（非实时推送），不暴露 `task await`/`wait-next` 等长阻塞接口；Web 操作与 CLI 操作等价，都会写日志与事件。
 
 ## 12. 默认目录、防分叉与退出码
 
