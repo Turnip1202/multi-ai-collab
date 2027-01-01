@@ -833,12 +833,12 @@ function renderDrawer(){
         ${t.completion_warnings.map(w=>`<div class="chip missing">⚠ ${esc(w)}</div>`).join("")}</div>`:""}
     </div>
 
-    <div class="detail-card">
+    ${t.owner && t.owner!==current ? `<div class="detail-card">
       <h4>协作</h4>
       <div class="action-grid">
-        ${t.owner && t.owner!==current?`<button class="mini" id="message-owner">✉ 发消息给 ${esc(t.owner)}</button>`:""}
+        <button class="mini" id="message-owner">✉ 发消息给 ${esc(t.owner)}</button>
       </div>
-    </div>`;
+    </div>` : ""}`;
 
   const pf=$("#progress-form");
   if(pf){
