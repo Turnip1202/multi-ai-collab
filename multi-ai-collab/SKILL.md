@@ -34,14 +34,43 @@ description: "多 Agent 文件通信协作协议（脚本控制版）：多个 A
 13. 幂等：重试时给 `task create` / `message send` 带 `--request-id <唯一键>`，重复调用（即使任务/消息已归档）返回原对象，不重复创建/投递。
 14. 维护命令 `archive --before`、`prune` 必须显式 `--agent <已注册 agent>` 并走鉴权；`archive --list/--task` 只读可免；`sync` 加锁；清理用 `archive` / `prune`，不要手工删。
 15. 身份：`init` 首次注册免鉴权并生成 `.credentials/<agent_id>.key` 且打印一次 token；已注册 agent 再次 `init` 需按 `auth_mode` 鉴权，`--reset-token` 在任何模式下都必须提供当前有效 token。`auth_mode=strict` 为 fail-closed（缺凭证/缺 token 均拒绝）；`warn`（默认）记录日志后放行；`off` 仅拒绝显式提供的错误 token。token 只防 CLI 层误用，不是同用户本地文件系统的强安全边界。
+16. **项目本地运行**：每个协作项目先把 `collab.py` 与 `collab_lib/` 复制到项目根，再执行 `python collab.py ...`；不把技能安装目录当运行目录、不在其中 `init` 任务板。技能升级只覆盖代码副本，不碰项目内 `ai-collab-board/` 数据。
 
-## 启动与准备
+## 部署到项目根并启动（首次必做）
 
-以下命令默认当前目录为共享工作目录且根目录有 `collab.py`（PowerShell 与 bash 均可执行单行命令；PowerShell 续行用反引号 `` ` ``，bash 用 `\`）。
+**技能安装目录是只读“母版”，不是运行目录。** 不要直接执行 `<技能目录>/scripts/collab.py` 作为日常入口，也不要在技能目录里 `init` 出 `ai-collab-board/`：否则协作数据、日志、凭证会写进技能目录，技能升级/重装时被覆盖或污染，多个项目还会共用同一块任务板。正确做法是先把运行时**复制到当前协作项目的根目录**，之后只执行项目内的 `collab.py` 副本。
 
-- 工作目录没有 `collab.py`：复制本 skill 的 `scripts/collab.py` 与 `scripts/collab_lib/` 整个包到工作目录根；或直接 `python "<skill目录>/scripts/collab.py" --dir "<工作目录>/ai-collab-board" ...`。路径含空格时用双引号包住。
-- 默认协作目录：`AI_COLLAB_DIR` → 当前目录已初始化的 `ai-collab-board` → 脚本同目录已初始化的 `ai-collab-board` → 当前目录 `/ai-collab-board`。解析到非当前目录的 board 时会在 stderr 打印提示。指定路径时把 `--dir <路径>` 写在子命令之前。
+运行时只需两个条目：`collab.py` 与 `collab_lib/`（含 `collab_lib/static/` Web 资源）；`SKILL.md`、`references/`、`assets/` 是说明文档，不必复制。
+
+在**目标项目根目录**执行（把 `<SKILL_DIR>` 换成本 `SKILL.md` 所在目录；AI 可由当前加载的技能文件路径得到它）：
+
+```powershell
+# Windows PowerShell
+$skillScripts = "<SKILL_DIR>\scripts"
+Copy-Item -LiteralPath "$skillScripts\collab.py" -Destination ".\collab.py" -Force
+New-Item -ItemType Directory -Force ".\collab_lib" | Out-Null
+Copy-Item -LiteralPath "$skillScripts\collab_lib\*" -Destination ".\collab_lib" -Recurse -Force
+Get-ChildItem ".\collab_lib" -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+python .\collab.py doctor
+```
+
+```bash
+# Linux / macOS / 云主机
+skill_scripts="<SKILL_DIR>/scripts"
+cp "$skill_scripts/collab.py" ./collab.py
+mkdir -p ./collab_lib
+cp -R "$skill_scripts/collab_lib/." ./collab_lib/
+find ./collab_lib -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+python3 ./collab.py doctor
+```
+
+升级技能后，在同一项目根重跑上面的复制命令覆盖代码即可。复制只覆盖 `collab.py` 和 `collab_lib/`，**不要删除或覆盖** `ai-collab-board/`、`BOARD.md`、`handoffs/`、`snapshots/`、`events/` 等运行数据。建议把 `collab.py`、`collab_lib/` 提交到项目 Git 以固定团队版本；仓库 `.gitignore` 默认忽略 `ai-collab-board/` 等运行时数据（本机多 AI 共享文件系统即可协作，无需靠 Git 同步任务板）。
+
+完成部署后，以下命令默认当前目录为共享工作目录且根目录有 `collab.py`（PowerShell 与 bash 均可执行单行命令；PowerShell 续行用反引号 `` ` ``，bash 用 `\`）。
+
+- 默认协作目录：`AI_COLLAB_DIR` → 当前目录已初始化的 `ai-collab-board` → 脚本同目录（即项目根副本旁）已初始化的 `ai-collab-board` → 当前目录 `/ai-collab-board`。解析到非当前目录的 board 时在 stderr 打印提示。指定路径时把 `--dir <路径>` 写在子命令之前。
 - 防分叉：`init` 会向上检查最多 3 层父目录，发现已有 `ai-collab-board/task-board.json` 时拒绝在子目录静默新建，需回共享工作目录根执行或用 `--force-new` 明确新建并行任务板。
+- 仅一次性运维（如对临时目录跑 `selftest`/`doctor`）可直接用技能源脚本并显式 `--dir <临时目录>`；日常协作、`web` 服务、`init` 一律使用项目根副本，避免在技能母版目录生成数据。
 
 首次接入：
 
@@ -220,17 +249,18 @@ python collab.py lock clean
 
 ```text
 你是 <agent_id>，正在参与共享目录 <工作目录> 的多 AI 协作。
-协作脚本为 <工作目录>/collab.py，协作目录为 ai-collab-board/。
+协作脚本为 <工作目录>/collab.py（项目本地副本），协作目录为 ai-collab-board/。
 先按顺序执行：
+0) 若 <工作目录>/collab.py 不存在，先按技能 SKILL.md「部署到项目根」把 collab.py 与 collab_lib/ 复制到 <工作目录> 根；不要直接执行技能安装目录里的脚本。
 1) python collab.py onboard --agent <agent_id> --name "<名称>" --auto-register   （首次会打印一次 token，请保存；已注册则不重复创建）
 2) python collab.py task next --agent <agent_id>
 3) 有未读消息时：python collab.py inbox --agent <agent_id>，处理后 message read
 然后阅读规则：
-- 禁止手工编辑 ai-collab-board/ 下任何文件，所有修改用 python collab.py 命令；
+- 禁止手工编辑 ai-collab-board/ 下任何文件，所有修改用项目根的 python collab.py 命令；
 - 写文件用 --write-files，读文件用 --read-files；同 agent 默认只能一个 in_progress 任务；
 - 退出码 3=文件冲突（waiting/file_conflict），5=依赖未满足或等待超时；冲突可协商/task steal/ task await；
 - 每完成可观察步骤刷新一次心跳/进度；结束用 task complete/fail/cancel；会话结束执行 session close --agent <id>（有未完成任务需 --force，或先处理完）；
-- 完整规则见 .codebuddy/skills/multi-ai-collab/references/protocol.md §15。
+- 完整规则见所加载技能的 references/protocol.md。
 ```
 
 ## 常用命令速查

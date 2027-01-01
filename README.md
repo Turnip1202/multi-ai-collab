@@ -47,7 +47,7 @@
 - Python **3.8+**
 - 所有参与者都能读写的**同一台机器上的本地文件系统**
 
-先克隆仓库并检查运行环境：
+先克隆仓库并检查运行环境（这是**技能源码/开发目录**，用于自检与升级，不建议直接在这里跑日常协作任务板）：
 
 ```bash
 git clone https://github.com/Turnip1202/multi-ai-collab.git
@@ -57,25 +57,31 @@ python scripts/collab.py doctor
 python scripts/collab.py selftest
 ```
 
-### 部署到共享工作目录
+### 部署到目标项目根（日常使用）
 
-把入口脚本与整个 `collab_lib` 包一起放进 AI 们共同使用的工作目录：
+把入口脚本与整个 `collab_lib` 包（含 `static/` Web 资源）复制到 AI 们共同使用的**目标项目根目录**，之后只运行该副本；`ai-collab-board/`、`BOARD.md`、`handoffs/` 等运行数据都落在这个项目里，不污染技能安装目录：
 
 ```text
-your-shared-workspace/
+your-project-root/
 ├── collab.py
-└── collab_lib/
-    ├── __init__.py
-    └── ...
+├── collab_lib/
+│   ├── __init__.py
+│   ├── static/
+│   └── ...
+└── ai-collab-board/   # init 后生成，建议加入 .gitignore
 ```
 
-例如从仓库根目录复制：
+例如从技能源码目录复制（Windows PowerShell 用 `Copy-Item -Recurse -Force`）：
 
 ```bash
-cp scripts/collab.py /path/to/your-shared-workspace/collab.py
-cp -R scripts/collab_lib /path/to/your-shared-workspace/collab_lib
-cd /path/to/your-shared-workspace
+cp scripts/collab.py /path/to/your-project-root/collab.py
+cp -R scripts/collab_lib /path/to/your-project-root/collab_lib
+find /path/to/your-project-root/collab_lib -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
+cd /path/to/your-project-root
+python collab.py doctor
 ```
+
+升级技能时重跑复制覆盖 `collab.py` 与 `collab_lib/` 即可，不要删除项目里的 `ai-collab-board/` 等数据；建议把这两个代码条目提交到项目 Git 固定版本。仅一次性运维（如对临时目录自检）可直接用源码脚本并显式 `--dir <目录>`。
 
 ### 注册会话并创建第一个任务
 
@@ -156,7 +162,7 @@ python collab.py task start --agent agent-B --task TASK-002
 | 完成并登记产物/交接 | `python collab.py task complete ... --artifacts out.xlsx --handoff` |
 | 会话收尾 / 维护预览 | `python collab.py session close --agent agent-A [--force]` / `maintenance auto` |
 | 浏览器控制台 | `python collab.py web`（默认 http://127.0.0.1:8765 ，可看可操作） |
-| 检查环境 / 运行自检 | `python collab.py doctor` / `python collab.py selftest`（30 项） |
+| 检查环境 / 运行自检 | `python collab.py doctor` / `python collab.py selftest`（31 项） |
 | 查看完整帮助 | `python collab.py --help` |
 
 任务结束请明确调用 `task complete`、`task fail` 或 `task cancel`。会话退出前收尾：
@@ -186,10 +192,10 @@ python collab.py session close --agent agent-A --force  # 确认下线，任务�
 
 ## 🧪 测试
 
-内置自检在临时目录运行，不会修改当前协作板：
+内置自检在临时目录运行，不会修改当前协作板。在技能源码/克隆目录执行：
 
 ```bash
-python scripts/collab.py selftest
+python scripts/collab.py selftest   # 31 项
 ```
 
 ## 🤝 参与贡献

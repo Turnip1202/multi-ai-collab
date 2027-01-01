@@ -111,7 +111,7 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 - 当前没有管理员角色：任何已注册且通过鉴权的 agent 都可以执行 `archive --before`、`prune` 与 `agent remove`。确需限制时，请在部署侧约束哪些 agent 能拿到凭证，或在外层流程审核这些命令。
 - `prune --errors-max` 在 `agent-<id>.lock` 内裁剪；日志/消息归档重名自动时间戳化；日志移动记录 `logs/system.log`。
 - `agent remove --agent actor --id target [--force]`：有 in_progress 且非 force 拒绝；force 先把目标 in_progress 任务转 waiting(owner_offline)；删除目标状态文件与凭证（吊销 token），保留日志/收件箱；写日志并通知等待冲突方。
-- `doctor` 无副作用（未初始化不创建目录），无鉴权；`ok=false` 退出 1。`selftest` 30 项含 4 项鉴权用例、P0 聚合查询、P1/P2 流程、Web 控制台 API（含 strict 下无/错 token 拒绝）及“复制部署后从子目录运行”回归，失败退出 1。
+- `doctor` 无副作用（未初始化不创建目录），无鉴权；`ok=false` 退出 1。`selftest` 31 项含 4 项鉴权用例、P0 聚合查询、P1/P2 流程、Web 控制台 API（含 strict 下无/错 token 拒绝）、“复制部署到干净项目根”与“复制部署后从子目录运行”回归，失败退出 1。
 - P0 聚合命令（`agent list`、`task next`、`inbox`、`task recover`）为只读推导：不修改任务状态、不自动 start/resume/steal/read；`onboard --auto-register` 仅在 agent 不存在时执行一次首次 `init`。恢复建议基于心跳与声明文件 mtime 的启发式判断，不能证明进程已退出，接管仍须显式 `task steal`。
 - `onboard --agent` 只读汇总：agent 状态/alive、未结束任务、全部 in_progress 占用、未读消息、警告。
 
@@ -135,6 +135,7 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 ## 12. 默认目录、防分叉与退出码
 
 - `default_root`：`AI_COLLAB_DIR` → `cwd/ai-collab-board`（已初始化）→ 脚本同目录 `ai-collab-board`（已初始化）→ `cwd/ai-collab-board`；解析到非当前目录 board 时 stderr 打印 `[信息] 使用协作目录`。
+- **部署隔离**：技能安装/源码目录是只读母版；日常运行前把 `collab.py` 与 `collab_lib/` 复制到目标项目根，在项目内执行，`ai-collab-board/` 也落在该项目根。未显式指定 `--dir`/`AI_COLLAB_DIR` 却解析到技能母版目录内的 board 时，CLI 在 stderr 打印部署警告（不阻断，兼容一次性运维）。升级只覆盖代码副本，不删运行数据。
 - `init` 新建任务板前向上最多 3 层查找已有 `ai-collab-board/task-board.json`，发现拒绝（2）并提示 `--dir`/`--force-new`；`doctor` 报告多份任务板。
 - 退出码：`0` 成功；`1` 仅 doctor/selftest 检查失败；`2` 参数/校验/权限/身份/IO（含未捕获 `OSError` 统一捕获，以及 `session close` 存在未结束 `in_progress` 且未 `--force`）；`3` 文件冲突；`4` 等锁超时或 lock clean 有失败；`5` 依赖未满足/message wait/task await/task wait-next 超时；`130` 中断。
 - `--json` 可在子命令前或后；所有叶子命令支持。
@@ -167,6 +168,7 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 你正在参与一个多 AI 协作任务，共享协作目录为 ai-collab-board/，操作脚本为 collab.py。
 
 必须遵守：
+0. 在目标项目根运行项目本地副本 `collab.py`；若根目录没有，先从技能 `scripts/` 复制 `collab.py` 与 `collab_lib/` 到项目根，不要直接执行技能安装目录里的脚本，也不要在技能目录初始化任务板。
 1. 每个 AI 使用唯一 agent_id；首次注册执行 python collab.py init --agent <id> --name <名称>（首次会生成凭证并打印一次 token；已注册后 init / --reset-token 需按 auth_mode 提供当前 token）。
 2. 禁止手工编辑 ai-collab-board/ 下任何文件（含 agents/、logs/、inbox/、lock/、.credentials/、archive/、task-board.*），一律通过 python collab.py 命令操作。
 3. 写文件用 --write-files（别名 --locked-files）声明，读文件用 --read-files（别名 --related-files）声明；只声明真实用到的路径。

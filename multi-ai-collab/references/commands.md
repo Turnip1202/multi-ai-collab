@@ -1,6 +1,6 @@
 # collab.py 命令参考（v3）
 
-脚本位置：`scripts/collab.py`（薄入口）+ `scripts/collab_lib/`（核心包）。仅依赖 Python 3.8+ 标准库；部署到工作目录根时，需要复制 `collab.py` 与 `collab_lib/` 整个目录，之后仍可简写为 `python collab.py ...`。
+脚本位置：技能母版内为 `scripts/collab.py`（薄入口）+ `scripts/collab_lib/`（核心包，含 `static/` Web 资源）。仅依赖 Python 3.8+ 标准库。**日常使用前先把这两个条目复制到目标协作项目根**，之后在该项目内执行 `python collab.py ...`；不要把技能安装目录当运行目录、不要在其中 `init` 任务板。升级时重跑复制覆盖代码即可，`ai-collab-board/` 等运行数据不受影响。
 
 > 兼容性说明：旧单文件版可直接 `from collab import ProtocolError` 这类库级导入已不再保证；`collab.py` 现在只承诺 CLI 行为。若外部脚本需要库 API，请改用 `from collab_lib import ...`。
 
@@ -10,7 +10,7 @@
 python collab.py [--dir <协作目录>] [--json] <主命令> [子命令] [参数...]
 ```
 
-- `--dir` 必须写在子命令之前，等价于环境变量 `AI_COLLAB_DIR`；默认协作目录解析：`AI_COLLAB_DIR` → 当前目录已初始化的 `ai-collab-board` → 脚本同目录已初始化的 `ai-collab-board` → 当前目录 `/ai-collab-board`。解析到非当前目录的 board 时 stderr 会提示。
+- `--dir` 必须写在子命令之前，等价于环境变量 `AI_COLLAB_DIR`；默认协作目录解析：`AI_COLLAB_DIR` → 当前目录已初始化的 `ai-collab-board` → 脚本同目录（项目根副本旁）已初始化的 `ai-collab-board` → 当前目录 `/ai-collab-board`。解析到非当前目录的 board 时 stderr 会提示；未显式指定目录却要在技能母版目录内落 board 时，stderr 会额外打印“复制到项目根”的警告（不阻断，便于一次性运维）。
 - 通用参数（所有叶子命令支持，可放子命令前或后）：`--json` 输出 JSON；`--token <token>` 身份凭证（或环境变量 `COLLAB_TOKEN`）。
 - 文件列表参数（`--write-files`、`--locked-files`、`--read-files`、`--related-files`、`--files`）空格分隔，路径相对共享工作目录（`ai-collab-board` 的父目录），脚本按真实路径规范化。
 - `--request-id` 幂等键用于 `task create`、`message send`。
