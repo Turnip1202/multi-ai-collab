@@ -42,6 +42,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hb.add_argument("--next-action", dest="next_action", default=None)
     p_show = agent_sub.add_parser("show", parents=[common], help="查看 agent 状态文件")
     p_show.add_argument("--agent", required=True)
+    p_alist = agent_sub.add_parser("list", parents=[common], help="列出所有 agent 的在线状态、当前任务与未读消息")
+    p_alist.add_argument("--status", choices=["online", "offline"], default=None, help="按在线状态过滤")
     p_rm = agent_sub.add_parser("remove", parents=[common], help="移除 agent 并吊销其凭证")
     p_rm.add_argument("--agent", required=True, help="执行移除操作的已注册 agent")
     p_rm.add_argument("--id", dest="target", required=True, help="被移除的 agent")
@@ -155,6 +157,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_tawait.add_argument("--timeout", type=float, default=300.0)
     p_tawait.add_argument("--interval", type=float, default=1.0)
 
+    p_tnext = task_sub.add_parser("next", parents=[common], help="聚合计算当前 agent 最应该执行的下一步（只读建议）")
+    p_tnext.add_argument("--agent", required=True)
+    p_tnext.add_argument("--limit", type=int, default=10, help="候选任务最多返回条数（默认 10）")
+    p_tnext.add_argument("--include-blocked", action="store_true", help="把等待人工/外部输入的任务也作为优先建议")
+
+    p_trec = task_sub.add_parser("recover", parents=[common], help="给出僵尸任务/离线占用的恢复建议（只读，不自动接管）")
+    p_trec.add_argument("--agent", required=True, help="查看建议的 agent（接管命令中作为操作者）")
+    p_trec.add_argument("--task", dest="task_id", default=None, help="只检查指定任务")
+    p_trec.add_argument("--stale-after", dest="stale_after", type=float, default=None, help="无文件活动多少秒视为可确认停滞（默认用心跳超时）")
+
     p_msg = sub.add_parser("message", help="消息信箱")
     msg_sub = p_msg.add_subparsers(dest="message_command", required=True)
     p_ms = msg_sub.add_parser("send", parents=[common], help="发送消息到对方 inbox")
@@ -182,6 +194,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_mst.add_argument("--message", dest="message_id", required=True)
 
     sub.add_parser("status", parents=[common], help="查看协作总览")
+
+    p_inbox = sub.add_parser("inbox", parents=[common], help="聚合未读消息、关联任务与建议动作（不自动标记已读）")
+    p_inbox.add_argument("--agent", required=True)
+    p_inbox.add_argument("--all", dest="include_read", action="store_true", help="包含已读消息")
+    p_inbox.add_argument("--task", dest="task_id", default=None, help="只看关联指定任务的消息")
+    p_inbox.add_argument("--limit", type=int, default=20)
 
     p_lock = sub.add_parser("lock", help="锁查看/清理")
     lock_sub = p_lock.add_subparsers(dest="lock_command", required=True)
@@ -213,6 +231,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ob = sub.add_parser("onboard", parents=[common], help="输出某个 agent 的接入摘要（任务/占用/未读消息）")
     p_ob.add_argument("--agent", required=True)
+    p_ob.add_argument("--name", default=None, help="配合 --auto-register：首次注册时的显示名")
+    p_ob.add_argument("--auto-register", action="store_true", help="agent 不存在时自动完成首次注册（仅本地单人场景）")
 
     sub.add_parser("doctor", parents=[common], help="检查环境与协作目录健康状态")
     sub.add_parser("selftest", parents=[common], help="在临时目录运行内置自检")
@@ -245,13 +265,13 @@ def _actor_of(args):
 
 def _needs_auth(args) -> bool:
     cmd = args.command
-    if cmd in ("status", "sync", "lock", "doctor", "selftest", "onboard", "init"):
+    if cmd in ("status", "sync", "lock", "doctor", "selftest", "onboard", "init", "inbox"):
         return False
-    if cmd == "task" and args.task_command in ("list", "show"):
+    if cmd == "task" and args.task_command in ("list", "show", "next", "recover"):
         return False
     if cmd == "message" and args.message_command in ("list", "status"):
         return False
-    if cmd == "agent" and args.agent_command == "show":
+    if cmd == "agent" and args.agent_command in ("show", "list"):
         return False
     if cmd == "archive":
         return getattr(args, "before", None) is not None
@@ -283,6 +303,21 @@ def cmd_dispatch(args, collab: Collab) -> int:
         return 0
 
     if cmd == "agent":
+        if args.agent_command == "list":
+            res = collab.agent_list(status_filter=args.status)
+            if as_json:
+                _emit_json(res)
+            else:
+                s = res["summary"]
+                print(f"agents: 共 {s['total']} | 在线 {s['online']} | 离线 {s['offline']} | 忙碌 {s['busy']}")
+                for a in res["agents"]:
+                    flag = "在线" if a["alive"] else "离线/超时"
+                    task = a["current_task_id"] or (a["in_progress_tasks"][0] if a["in_progress_tasks"] else "-")
+                    print(
+                        f"  {a['agent_id']} [{a['status']}/{flag}] task={task} "
+                        f"unread={a['unread_messages']} hb_age={a['heartbeat_age_seconds']}s"
+                    )
+            return 0
         if args.agent_command == "remove":
             res = collab.agent_remove(args.agent, args.target, force=args.force, reason=args.reason)
             if as_json:
@@ -440,6 +475,39 @@ def cmd_dispatch(args, collab: Collab) -> int:
             else:
                 print(f"任务 {task['task_id']} 已可启动（依赖满足且无阻塞冲突）；请执行 task start/resume")
             return 0
+        if tc == "next":
+            res = collab.task_next(args.agent, limit=args.limit, include_blocked=args.include_blocked)
+            if as_json:
+                _emit_json(res)
+            else:
+                r = res["recommendation"]
+                print(f"建议动作: {r['action']}" + (f" ({r['task_id']})" if r.get("task_id") else "") + f" - {r['reason']}")
+                if r.get("command"):
+                    print(f"  执行: {r['command']}")
+                for w in res["warnings"]:
+                    print(f"[警告] {w}")
+                if res["candidates"]:
+                    print("候选任务:")
+                    for t in res["candidates"]:
+                        print(f"  {t['task_id']} [{t['status']}/{t.get('wait_kind') or '-'}] {t['action']}: {t['title']}")
+            return 0
+        if tc == "recover":
+            res = collab.recover_suggestions(agent=args.agent, task_id=args.task_id, stale_after=args.stale_after)
+            if as_json:
+                _emit_json(res)
+            else:
+                if not res["recoveries"]:
+                    print("没有处于 in_progress 的待恢复任务")
+                for item in res["recoveries"]:
+                    print(
+                        f"{item['task_id']} owner={item['owner']} -> {item['recommendation']} ({item['reason']})"
+                    )
+                    print(f"  风险: {item['risk']}")
+                    if item.get("required_command"):
+                        print(f"  确认后执行: {item['required_command']}")
+                for lock in res["expired_locks"]:
+                    print(f"[过期锁] {lock['name']}.lock holder={lock.get('holder')}（可执行 lock clean）")
+            return 0
         if tc == "show":
             board = collab.read_board()
             task = collab.find_task(board, args.task_id, required=False)
@@ -514,6 +582,24 @@ def cmd_dispatch(args, collab: Collab) -> int:
                 for m in messages:
                     print(f"{m.get('message_id')} [{m.get('status')}] from={m.get('from')} type={m.get('type')} subject={m.get('subject')}")
             return 0
+
+    if cmd == "inbox":
+        res = collab.inbox_summary(
+            args.agent, include_read=args.include_read,
+            task_id=args.task_id, limit=args.limit,
+        )
+        if as_json:
+            _emit_json(res)
+        else:
+            print(f"inbox: 未读 {res['unread_count']}，返回 {len(res['messages'])} 条")
+            for m in res["messages"]:
+                task = f" task={m['task_id']}" if m.get("task_id") else ""
+                print(f"  {m['message_id']} from={m['from']} type={m['type']}{task} -> {m['suggested_action']}")
+                print(f"    {m['subject']}")
+                print(f"    读: {m['commands'][0]}")
+            if not res["messages"]:
+                print("（无消息）")
+        return 0
 
     if cmd == "status":
         if as_json:
@@ -610,10 +696,17 @@ def cmd_dispatch(args, collab: Collab) -> int:
         return 0
 
     if cmd == "onboard":
-        res = collab.onboard(args.agent)
+        if getattr(args, "auto_register", False):
+            res = collab.onboard_auto(args.agent, name=getattr(args, "name", None))
+        else:
+            res = collab.onboard(args.agent)
         if as_json:
             _emit_json(res)
         else:
+            if res.get("created"):
+                print(f"已自动注册新 agent: {args.agent}")
+                if res.get("token"):
+                    print(f"身份凭证已生成（仅本次显示）: token={res['token']}")
             a = res["agent"]
             print(f"=== onboard: {a['agent_id']} ({a['display_name']}) ===")
             print(f"状态: {a['status']} | alive={a['alive']} | 当前任务={a['current_task_id'] or '-'} | 心跳={a['last_heartbeat_at']}")

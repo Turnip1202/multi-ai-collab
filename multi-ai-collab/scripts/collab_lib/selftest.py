@@ -495,6 +495,88 @@ class SelfTestMixin:
                 assert p.returncode == 0, p.stderr
                 assert json.loads(p.stdout).get("root") == str(c.root)
 
+            def t_automation_p0():
+                c, _ = fresh("auto")
+                lst = c.agent_list()
+                assert {a["agent_id"] for a in lst["agents"]} == {"agent-A", "agent-B"}
+                assert lst["summary"]["total"] == 2
+
+                assert c.task_next("agent-A")["recommendation"]["action"] == "idle"
+
+                t1 = c.task_create("agent-A", "A写", write_files=["a.txt"])
+                c.task_start("agent-A", t1["task_id"])
+                t2 = c.task_create("agent-B", "B写", write_files=["a.txt"])
+                nxt_b = c.task_next("agent-B")
+                assert nxt_b["recommendation"]["task_id"] == t2["task_id"]
+                assert nxt_b["recommendation"]["action"] in ("wait_conflict", "await")
+
+                c.message_send(
+                    "agent-A", "agent-B", subject="协商顺序", content="等我完成",
+                    related_task_id=t2["task_id"],
+                )
+                ib = c.inbox_summary("agent-B")
+                assert ib["unread_count"] == 1
+                assert ib["messages"][0]["task_id"] == t2["task_id"]
+                assert len(c.message_list("agent-B")) == 1, "inbox 汇总不能自动标记已读"
+
+                data = c.load_agent("agent-A")
+                data["last_heartbeat_at"] = "2020-01-01T00:00:00+08:00"
+                data["status"] = "working"
+                c.write_agent("agent-A", data)
+                f = c.workspace / "a.txt"
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("x", encoding="utf-8")
+                old_ts = time.time() - 100000
+                os.utime(f, (old_ts, old_ts))
+                rec = c.recover_suggestions(agent="agent-B")
+                item = [r for r in rec["recoveries"] if r["task_id"] == t1["task_id"]][0]
+                assert item["recommendation"] == "confirm_and_steal", item
+                assert "task steal" in item["required_command"]
+
+                c.task_complete("agent-A", t1["task_id"], result="done")
+                nxt_ready = c.task_next("agent-B")
+                assert nxt_ready["recommendation"]["action"] == "start", nxt_ready["recommendation"]
+
+                t3 = c.task_create("agent-B", "下游任务", depends_on=[t2["task_id"]])
+                nxt_dep = c.task_next("agent-B")
+                assert nxt_dep["recommendation"]["task_id"] == t2["task_id"]
+                c.task_start("agent-B", t2["task_id"])
+                nxt_run = c.task_next("agent-B")
+                assert nxt_run["recommendation"]["action"] == "continue"
+                assert any(x["task_id"] == t3["task_id"] for x in nxt_run["candidates"])
+
+                reg = c.onboard_auto("agent-C", name="C")
+                assert reg["created"] is True and reg.get("token")
+                assert reg["next_action"]["action"] == "idle"
+                again = c.onboard_auto("agent-C")
+                assert again["created"] is False and "token" not in again
+
+            def t_automation_cli():
+                c, _ = fresh("autocli")
+                import subprocess
+                script = str(_cli_entry_path())
+
+                def run(*args):
+                    return subprocess.run(
+                        [sys.executable, script, "--dir", str(c.root), "--json", *args],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
+                    )
+
+                c.task_create("agent-A", "CLI任务", write_files=["x.txt"])
+                for args in (
+                    ("agent", "list"),
+                    ("task", "next", "--agent", "agent-A"),
+                    ("inbox", "--agent", "agent-A"),
+                    ("task", "recover", "--agent", "agent-A"),
+                ):
+                    p = run(*args)
+                    assert p.returncode == 0, (args, p.returncode, p.stderr)
+                    json.loads(p.stdout)
+
+                p = run("onboard", "--agent", "agent-NEW", "--auto-register", "--name", "新会话")
+                assert p.returncode == 0, p.stderr
+                assert json.loads(p.stdout)["created"] is True
+
             for name, fn in (
                 ("init_atomic_session_id", t_init_atomic),
                 ("task_idempotent", t_idempotent),
@@ -521,6 +603,8 @@ class SelfTestMixin:
                 ("upward_board_guard", t_upward_guard),
                 ("cli_smoke_json_onboard", t_cli_smoke),
                 ("deployed_entry_from_subdir", t_deployed_entry_from_subdir),
+                ("automation_p0_queries", t_automation_p0),
+                ("automation_p0_cli", t_automation_cli),
             ):
                 check(name, fn)
         return {
