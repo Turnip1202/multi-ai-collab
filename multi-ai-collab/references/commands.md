@@ -50,6 +50,7 @@ python collab.py [--dir <协作目录>] [--json] <主命令> [子命令] [参数
 | --- | --- |
 | `agent heartbeat --agent <id> [--status idle\|working\|waiting\|blocked\|offline] [--step ...] [--task ...] [--files ...] [--next-action ...]` | 更新本人心跳与字段。`--status offline` 把名下 `in_progress` 任务转 `waiting(owner_offline)` 并通知等待冲突方；离线后下次 heartbeat 不带 `--status` 恢复 `idle`。写 agent 状态文件在 `agent-<id>.lock` 锁内完成 |
 | `agent show --agent <id>` | 输出 agent 状态 JSON |
+| `agent list [--status online\|offline] [--json]` | 列出全部 agent：在线判定、心跳年龄、当前任务、`in_progress` 数量、未读消息数、凭证是否存在；只读，不刷新心跳 |
 | `agent remove --agent <actor> --id <target> [--force] [--reason ...] [--json]` | 移除目标 agent：有 `in_progress` 任务且未 `--force` 时拒绝；`--force` 先把任务转 `waiting(owner_offline)` 释放占用；删除其状态文件与 `.credentials/<id>.key`（吊销凭证），保留日志/收件箱；修改他人状态属于受控维护例外 |
 
 ## task
@@ -71,6 +72,8 @@ python collab.py [--dir <协作目录>] [--json] <主命令> [子命令] [参数
 | `task reopen --agent <id> --task <id> [--reason ...]` | 把任务板内已结束任务重开为 `pending`（清空 result/时间戳、进度 0、`reopen_count += 1`）；归档任务暂不支持 |
 | `task await --agent <id> --task <id> [--timeout 秒，默认 300] [--interval 秒，默认 1.0] [--json]` | 阻塞等待任务满足依赖且无阻塞文件冲突；就绪返回 0 并输出任务（不自动 start）；超时返回 5；等待期间自动刷新本人心跳 |
 | `task list [--status ...] [--owner ...] [--json]` | 列出任务板内任务 |
+| `task next --agent <id> [--limit N] [--include-blocked] [--json]` | **只读建议**：综合当前任务、依赖、文件冲突、未读消息，返回 `recommendation.action/command` 与候选列表；不会自动 claim/start/resume |
+| `task recover --agent <id> [--task <id>] [--stale-after 秒] [--json]` | **只读恢复建议**：检查 `in_progress` 任务的 owner 心跳、显式离线状态与声明文件最近活动时间，给出 `owner_active/wait_and_observe/confirm_and_steal/review_and_steal/self_running` 建议和确认后的 `task steal` 命令；**不自动接管、不释放占用** |
 | `task show --task <id> [--include-archive]` | 输出任务 JSON（始终 JSON）；`--include-archive` 在任务板不存在时查 `archive/`，并标记 `_archived` |
 
 ### 任务状态机与等待类型
@@ -100,12 +103,26 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 | `message wait --agent <id> [--timeout 秒] [--from <发送者>] [--interval 秒] [--json]` | 阻塞等待未读消息；有消息返回 0（不自动归档），超时 5；等待期间自动刷新本人心跳（默认每 60 秒） |
 | `message status --agent <收件人> --message <MSG-id> [--json]` | 查询消息在收件箱的投递状态：`location`=`inbox`(unread)/`processed`(read)/`archive`，含 `from/to/created_at/read_at/path` |
 
+## inbox 聚合收件箱
+
+| 命令 | 说明 |
+| --- | --- |
+| `inbox --agent <id> [--all] [--task <TASK-id>] [--limit N] [--json]` | 聚合消息及其关联任务状态，给出 `suggested_action`（`read`/`read_and_reply`/`read_and_decide`）与可复制命令；**不会自动标记已读**，处理后仍需 `message read` |
+
+`task next` 的建议动作取值：`continue`（已有进行中任务）、`resume`（等待已解除）、`start`/`claim_or_start`（可开始）、`await`（等依赖）、`wait_conflict`（等文件冲突）、`recover`（owner 离线）、`inspect`（被接管）、`read_inbox`（有未读消息）、`wait_external`（等人工/外部输入）、`idle`。
+
+## 自动化接入
+
+| 命令 | 说明 |
+| --- | --- |
+| `onboard --agent <id> [--name <名称>] --auto-register [--json]` | agent 不存在时先完成首次注册（返回一次性 `token`），再输出接入摘要与 `next_action`；已存在则不注册、不复活 offline，`created=false` 且不返回 token。仅适合本地单人单任务板；多人共享仍应显式 `init` 并保管 token |
+
 ## 维护与管理命令
 
 | 命令 | 说明 |
 | --- | --- |
 | `status [--json]` | 任务、AI 状态/心跳判定（`offline` 显示“离线”）、活动写/读占用、锁、未读消息 |
-| `onboard --agent <id> [--json]` | 输出该 agent 的接入摘要：状态/alive、未结束任务、全部 `in_progress` 占用、未读消息、警告（离线/过期锁） |
+| `onboard --agent <id> [--auto-register] [--name ...] [--json]` | 输出该 agent 的接入摘要：状态/alive、未结束任务、全部 `in_progress` 占用、未读消息、警告（离线/过期锁）；`--auto-register` 见“自动化接入” |
 | `lock list [--json]` / `lock clean [--json]` | 列出锁；清理过期锁返回 `{cleaned, failed}`，有失败退出 4 |
 | `sync [--json]` | 在 `task-board.lock` 内重新渲染 `task-board.md` |
 | `archive --before <YYYY-MM-DD> --agent <已注册agent> [--json]` | 鉴权；归档严格早于该日期 00:00（不含当日）的已结束任务到 `archive/<年>-Q<季>.json`，追加 `archived_at/archived_by`，更新 `meta.archived_tasks`（保留幂等映射与编号只增不减） |
@@ -114,7 +131,7 @@ pending ──start──▶ in_progress ──complete──▶ completed ─�
 | `prune --agent <已注册agent> [--logs-days N] [--inbox-days N] [--errors-max N] [--json]` | 鉴权；至少一项。旧日志、旧已读消息移动到 `archive/`（同名目标自动追加时间戳不覆盖）；`--errors-max` 在 `agent-<id>.lock` 内裁剪每个 agent 的 `errors` |
 | `broadcast --agent <id> --subject ... --content ... [--type ...] [--task ...] [--json]` | 向除自己外所有已注册 agent 逐个 `message send`；返回 `{sent, failed}` |
 | `doctor [--json]` | 检查 Python、目录可写性（未初始化时只检查父目录，**不创建目录**）、config 合法性、多份任务板、过期锁、心跳超时 agent；`ok=false` 退出 1 |
-| `selftest [--json]` | 临时目录运行 25 项测试：锁/接管上限/释放容错/冲突矩阵 warn/单 agent 多任务守卫/steal 清视图/offline 与 init/依赖完成与失败传播/归档编号与幂等/消息等待心跳与收件人校验与状态/await 冲突解除/鉴权 4 项/路径/doctor 无副作用/向上分叉保护/CLI 冒烟/复制部署后子目录运行 |
+| `selftest [--json]` | 临时目录运行 27 项测试：锁/接管上限/释放容错/冲突矩阵 warn/单 agent 多任务守卫/steal 清视图/offline 与 init/依赖完成与失败传播/归档编号与幂等/消息等待心跳与收件人校验与状态/await 冲突解除/鉴权 4 项/路径/doctor 无副作用/向上分叉保护/CLI 冒烟/复制部署后子目录运行/P0 聚合查询（agent list、task next、inbox、recover、onboard 自动注册）及其 CLI 接线 |
 
 `task-board.md`“已结束”段最多渲染最近 20 条。
 

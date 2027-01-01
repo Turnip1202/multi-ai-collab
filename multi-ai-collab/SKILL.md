@@ -49,11 +49,15 @@ description: "多 Agent 文件通信协作协议（脚本控制版）：多个 A
 # PowerShell 示例（bash 直接执行同一命令即可）
 python collab.py doctor
 python collab.py selftest
+# 方式一：显式注册（首次会打印一次 token）
 python collab.py init --agent agent-A --name "任务A"
 python collab.py onboard --agent agent-A
+# 方式二：本地单人场景可一条命令自动注册并拿到接入摘要（含 next_action）
+python collab.py onboard --agent agent-A --name "任务A" --auto-register
+python collab.py task next --agent agent-A
 python collab.py status
 python collab.py task list --json
-python collab.py message list --agent agent-A
+python collab.py inbox --agent agent-A
 ```
 
 - `init` 首次输出一次性 token；严格模式（`auth_mode=strict`）下所有需要身份的命令需带 `--token <token>` 或设 `COLLAB_TOKEN` 环境变量。`--reset-token` 必须同时带当前 token。`agent remove --agent <执行者> --id <目标>` 可吊销凭证并移除状态文件（有 in_progress 任务时需 `--force` 释放后再移除）。
@@ -119,6 +123,29 @@ python collab.py agent heartbeat --agent agent-A --status offline
 - `agent heartbeat --status offline` 会把名下 `in_progress` 任务转 `waiting(owner_offline)` 并通知等待冲突方；`init` 不会把 offline 改回在线。
 - 会话结束前检查 inbox 是否有未处理交接消息；接入新会话可先跑 `onboard --agent <id>`。
 
+### 4. 下一步建议、收件箱与恢复建议（只读聚合）
+
+不想每次手工翻任务板判断“现在该做什么”时，用聚合命令；它们**只计算和建议，不改变任务状态**：
+
+```powershell
+# 我（agent-A）现在最该做什么：返回 action/reason/command 与候选任务
+python collab.py task next --agent agent-A --json
+
+# 聚合未读消息、关联任务状态与建议动作（不会自动已读）
+python collab.py inbox --agent agent-A
+
+# 查看所有 agent 在线/忙碌/未读情况
+python collab.py agent list
+
+# 心跳超时或疑似僵尸任务：给等待/确认接管建议，不会自动 steal
+python collab.py task recover --agent agent-A
+python collab.py task recover --agent agent-A --task TASK-002
+```
+
+- `task next` 的动作包括 `continue/resume/start/claim_or_start/await/wait_conflict/recover/inspect/read_inbox/wait_external/idle`，JSON 中 `command` 是可直接执行的对应命令。
+- `task recover` 综合心跳、owner 是否显式离线、声明文件最近修改时间给出 `wait_and_observe` 或 `confirm_and_steal`；**心跳超时不等于进程已死，禁止据此自动接管**，确认原会话结束后再显式 `task steal`。
+- `inbox` 只汇总；处理消息仍需 `message read`，回复仍需 `message send`。
+
 ## 冲突与异常处理
 
 ### 文件冲突（退出码 3）
@@ -154,7 +181,7 @@ python collab.py lock clean
 - `archive --before YYYY-MM-DD --agent <id>` 只归档严格早于该日期 00:00（不含当日）完成的 `completed/failed/cancelled` 任务，移入 `archive/<年>-Q<季>.json`，记录 `archived_at/archived_by` 与任务板 meta；任务/消息编号只增不减，request-id 幂等映射与归档依赖摘要保留。`--list/--quarter/--task` 可读归档。
 - `task-board.md` 已结束段最多渲染最近 20 条。
 - `prune` 把旧日志/旧已读消息移入 `archive/`（目标重名自动加时间戳后缀，不覆盖历史），`--errors-max` 在 agent 文件锁内裁剪 `errors`。`archive --before` 与 `prune` 需要已注册 `--agent` 并通过鉴权。
-- `doctor` 无副作用（未初始化目录不会创建目录），检查多份任务板/配置/过期锁/离线 agent；`ok=false` 退出码 1。`selftest` 在临时目录运行 25 项自检（含 4 项鉴权用例与“复制部署后从子目录运行”回归），通过 0 / 失败 1。
+- `doctor` 无副作用（未初始化目录不会创建目录），检查多份任务板/配置/过期锁/离线 agent；`ok=false` 退出码 1。`selftest` 在临时目录运行 27 项自检（含 4 项鉴权用例、P0 聚合查询与“复制部署后从子目录运行”回归），通过 0 / 失败 1。
 
 ## 会话接入提示词模板（复制给新 AI 会话）
 
@@ -162,9 +189,9 @@ python collab.py lock clean
 你是 <agent_id>，正在参与共享目录 <工作目录> 的多 AI 协作。
 协作脚本为 <工作目录>/collab.py，协作目录为 ai-collab-board/。
 先按顺序执行：
-1) python collab.py init --agent <agent_id> --name "<名称>"   （首次会打印一次 token，请保存）
-2) python collab.py onboard --agent <agent_id>
-3) python collab.py message list --agent <agent_id>
+1) python collab.py onboard --agent <agent_id> --name "<名称>" --auto-register   （首次会打印一次 token，请保存；已注册则不重复创建）
+2) python collab.py task next --agent <agent_id>
+3) 有未读消息时：python collab.py inbox --agent <agent_id>，处理后 message read
 然后阅读规则：
 - 禁止手工编辑 ai-collab-board/ 下任何文件，所有修改用 python collab.py 命令；
 - 写文件用 --write-files，读文件用 --read-files；同 agent 默认只能一个 in_progress 任务；
@@ -178,7 +205,8 @@ python collab.py lock clean
 | 目的 | 命令 |
 | --- | --- |
 | 注册/刷新/移除 | `init --agent A --name 名称 [--force-new] [--reset-token --token 当前token]` / `agent remove --agent A --id B [--force]` |
-| 健康检查/自检/接入 | `doctor` / `selftest` / `onboard --agent A` |
+| 健康检查/自检/接入 | `doctor` / `selftest` / `onboard --agent A [--auto-register]` |
+| 下一步/收件箱/恢复 | `task next --agent A` / `inbox --agent A` / `task recover --agent A` / `agent list` |
 | 全局总览 | `status` / `status --json` |
 | 创建任务 | `task create --agent A --title ... --write-files ... --read-files ... [--depends-on ...] [--owner B] [--unassigned] [--request-id ...] [--start]` |
 | 开始/恢复/认领/派发/接管 | `task start [--force] [--allow-multi]` / `task resume` / `task claim` / `task assign` / `task steal` |
