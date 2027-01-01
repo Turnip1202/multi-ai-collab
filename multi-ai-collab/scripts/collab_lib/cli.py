@@ -276,6 +276,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ob.add_argument("--name", default=None, help="配合 --auto-register：首次注册时的显示名")
     p_ob.add_argument("--auto-register", action="store_true", help="agent 不存在时自动完成首次注册（仅本地单人场景）")
 
+    p_web = sub.add_parser("web", parents=[common], help="启动本地只读+操作 Web 控制台（默认仅绑定 127.0.0.1）")
+    p_web.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1；0.0.0.0 会暴露到局域网）")
+    p_web.add_argument("--port", type=int, default=8765, help="端口（默认 8765；0 表示随机端口）")
+    p_web.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
+
     sub.add_parser("doctor", parents=[common], help="检查环境与协作目录健康状态")
     sub.add_parser("selftest", parents=[common], help="在临时目录运行内置自检")
     return parser
@@ -307,7 +312,7 @@ def _actor_of(args):
 
 def _needs_auth(args) -> bool:
     cmd = args.command
-    if cmd in ("status", "sync", "lock", "doctor", "selftest", "onboard", "init", "inbox", "board", "events"):
+    if cmd in ("status", "sync", "lock", "doctor", "selftest", "onboard", "init", "inbox", "board", "events", "web"):
         return False
     if cmd == "task" and args.task_command in ("list", "show", "next", "recover"):
         return False
@@ -881,6 +886,11 @@ def cmd_dispatch(args, collab: Collab) -> int:
                         f"{ev['timestamp']} {ev['event_type']} "
                         f"agent={ev.get('agent_id') or '-'} task={ev.get('task_id') or '-'}"
                     )
+        return 0
+
+    if cmd == "web":
+        from .webapp import serve
+        serve(collab, host=args.host, port=args.port, open_browser=not args.no_open)
         return 0
 
     if cmd == "doctor":

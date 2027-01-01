@@ -723,6 +723,114 @@ class SelfTestMixin:
                 assert p.returncode == 0, p.stderr
                 assert json.loads(p.stdout)["offline"] is True
 
+            def t_web_console():
+                import threading
+                import urllib.request
+                import urllib.error
+                from http.server import ThreadingHTTPServer
+                from .webapp import build_handler
+
+                c, tokens = fresh("web")
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), build_handler(c))
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+
+                def req(method, path, body=None):
+                    data = None
+                    headers = {}
+                    if body is not None:
+                        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                        headers["Content-Type"] = "application/json"
+                    r = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}", data=data,
+                        headers=headers, method=method,
+                    )
+                    try:
+                        with urllib.request.urlopen(r, timeout=10) as resp:
+                            raw = resp.read().decode("utf-8")
+                            if "application/json" in resp.headers.get("Content-Type", ""):
+                                return resp.status, json.loads(raw)
+                            return resp.status, raw
+                    except urllib.error.HTTPError as e:
+                        raw = e.read().decode("utf-8")
+                        return e.code, (json.loads(raw) if raw else {})
+
+                try:
+                    st, page = req("GET", "/")
+                    assert st == 200 and "控制台" in page, st
+
+                    st, ov = req("GET", "/api/overview")
+                    assert st == 200 and ov["ok"] and len(ov["data"]["agents"]) == 2
+
+                    st, plan = req("GET", "/api/maintenance-plan")
+                    assert st == 200 and plan["data"]["dry_run"] is True
+
+                    st, bad = req("POST", "/api/action", {"action": "nope", "agent": "agent-A"})
+                    assert st == 400 and bad["ok"] is False
+
+                    st, noagent = req("POST", "/api/action", {"action": "task_start"})
+                    assert st == 400 and noagent["ok"] is False
+
+                    # warn 模式完整任务流转
+                    st, created = req("POST", "/api/action", {
+                        "agent": "agent-A", "action": "task_create",
+                        "payload": {"title": "Web任务", "writeFiles": ["web.txt"]},
+                    })
+                    assert st == 200 and created["ok"], created
+                    tid = created["data"]["task_id"]
+
+                    st, started = req("POST", "/api/action", {
+                        "agent": "agent-A", "action": "task_start",
+                        "payload": {"taskId": tid},
+                    })
+                    assert st == 200 and started["data"]["status"] == "in_progress", started
+
+                    (c.workspace / "web.txt").write_text("hi", encoding="utf-8")
+                    st, done = req("POST", "/api/action", {
+                        "agent": "agent-A", "action": "task_complete",
+                        "payload": {"taskId": tid, "result": "ok",
+                                    "artifacts": ["web.txt"], "handoff": True},
+                    })
+                    assert st == 200 and done["data"]["status"] == "completed", done
+                    assert done["data"]["artifacts"][0]["exists"] is True
+                    assert done["data"]["handoff_file"]
+
+                    # 消息 + 收件箱
+                    st, sent = req("POST", "/api/action", {
+                        "agent": "agent-A", "action": "message_send",
+                        "payload": {"to": "agent-B", "subject": "通知", "content": "x"},
+                    })
+                    assert st == 200 and sent["ok"], sent
+                    st, ib = req("GET", "/api/inbox?agent=agent-B")
+                    assert st == 200 and ib["data"]["unread_count"] == 1
+
+                    # strict：无/错 token 拒绝，正确 token 放行
+                    cfg = json.loads(c.config_path.read_text(encoding="utf-8"))
+                    cfg["auth_mode"] = "strict"
+                    c.config_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+                    st, denied = req("POST", "/api/action", {
+                        "agent": "agent-A", "action": "task_create",
+                        "payload": {"title": "无token"},
+                    })
+                    assert st == 400 and denied["ok"] is False and denied.get("exit_code") == 2, denied
+
+                    st, wrong = req("POST", "/api/action", {
+                        "agent": "agent-A", "token": "bad", "action": "task_create",
+                        "payload": {"title": "错token"},
+                    })
+                    assert st == 400 and wrong["ok"] is False
+
+                    st, okauth = req("POST", "/api/action", {
+                        "agent": "agent-A", "token": tokens["agent-A"],
+                        "action": "task_create", "payload": {"title": "正确token"},
+                    })
+                    assert st == 200 and okauth["ok"], okauth
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
             for name, fn in (
                 ("init_atomic_session_id", t_init_atomic),
                 ("task_idempotent", t_idempotent),
@@ -753,6 +861,7 @@ class SelfTestMixin:
                 ("automation_p0_cli", t_automation_cli),
                 ("flow_p1_p2_library", t_flow_p1_p2),
                 ("flow_p1_p2_cli", t_flow_cli),
+                ("web_console_api", t_web_console),
             ):
                 check(name, fn)
         return {
