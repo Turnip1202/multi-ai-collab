@@ -69,6 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tc.add_argument("--unassigned", action="store_true", help="创建无主任务")
     p_tc.add_argument("--request-id", dest="request_id", default=None, help="幂等键")
     p_tc.add_argument("--start", action="store_true", help="创建后立即尝试 start")
+    p_tc.add_argument("--after", nargs="+", default=None, help="前置任务 ID（--depends-on 的语义化别名）")
+    p_tc.add_argument("--consume-artifacts", dest="consume_artifacts", action="store_true",
+                      help="把 --after 上游任务登记的产物自动并入本任务读依赖")
+    p_tc.add_argument("--inherit-reads", dest="inherit_reads", action="store_true",
+                      help="继承 --after 上游任务声明的读依赖文件")
 
     p_ts = task_sub.add_parser("start", parents=[common], help="开始任务（检查依赖与文件冲突）")
     p_ts.add_argument("--agent", required=True)
@@ -110,6 +115,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_tdone.add_argument("--result", default=None)
     p_tdone.add_argument("--notify", nargs="+", default=None, help="完成后通知指定 agent")
     p_tdone.add_argument("--unblock", nargs="+", default=None, help="显式解除依赖本任务的 waiting/blocked 任务")
+    p_tdone.add_argument("--artifacts", nargs="+", default=None, help="本次产出文件路径（登记并校验存在性）")
+    p_tdone.add_argument("--handoff", action="store_true", help="生成 Markdown 交接文件（产物/漂移/下游/警告）")
 
     p_tf = task_sub.add_parser("fail", parents=[common], help="标记任务失败")
     p_tf.add_argument("--agent", required=True)
@@ -167,6 +174,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_trec.add_argument("--task", dest="task_id", default=None, help="只检查指定任务")
     p_trec.add_argument("--stale-after", dest="stale_after", type=float, default=None, help="无文件活动多少秒视为可确认停滞（默认用心跳超时）")
 
+    p_twn = task_sub.add_parser("wait-next", parents=[common], help="阻塞等待下一个可行动事件（依赖解除/冲突释放/新消息；超时退出码 5）")
+    p_twn.add_argument("--agent", required=True)
+    p_twn.add_argument("--timeout", type=float, default=300.0)
+    p_twn.add_argument("--interval", type=float, default=1.0)
+
     p_msg = sub.add_parser("message", help="消息信箱")
     msg_sub = p_msg.add_subparsers(dest="message_command", required=True)
     p_ms = msg_sub.add_parser("send", parents=[common], help="发送消息到对方 inbox")
@@ -222,6 +234,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_prune.add_argument("--inbox-days", type=int, default=None)
     p_prune.add_argument("--errors-max", type=int, default=None)
 
+    p_board = sub.add_parser("board", help="自动生成可读看板文件")
+    board_sub = p_board.add_subparsers(dest="board_command", required=True)
+    p_br = board_sub.add_parser("render", parents=[common], help="汇总 agent/任务/阻塞/锁/最近完成，写入 BOARD.md")
+    p_br.add_argument("--output", default=None, help="输出路径（默认协作目录上级工作区 BOARD.md）")
+
+    p_sess = sub.add_parser("session", help="会话收尾")
+    sess_sub = p_sess.add_subparsers(dest="session_command", required=True)
+    p_sc = sess_sub.add_parser("close", parents=[common], help="结束当前会话：有 in_progress 时默认拒绝，--force 转 offline 释放")
+    p_sc.add_argument("--agent", required=True)
+    p_sc.add_argument("--force", action="store_true", help="允许存在 in_progress 任务并转 waiting(owner_offline)")
+    p_sc.add_argument("--handoff", action="store_true", help="生成会话交接 Markdown")
+    p_sc.add_argument("--reason", default=None)
+
+    p_maint = sub.add_parser("maintenance", help="维护自动化（默认预览，不改动）")
+    maint_sub = p_maint.add_subparsers(dest="maintenance_command", required=True)
+    p_ma = maint_sub.add_parser("auto", parents=[common], help="汇总过期锁/可归档任务/旧日志旧消息；默认 dry-run")
+    p_ma.add_argument("--agent", default=None, help="实际执行（--execute）时必填")
+    p_ma.add_argument("--execute", action="store_true", help="真正执行 lock clean/archive/prune（默认仅预览）")
+    p_ma.add_argument("--archive-before", dest="archive_before", default=None, help="归档严格早于该日期的已结束任务 YYYY-MM-DD")
+    p_ma.add_argument("--logs-days", dest="logs_days", type=int, default=30)
+    p_ma.add_argument("--inbox-days", dest="inbox_days", type=int, default=30)
+    p_ma.add_argument("--errors-max", dest="errors_max", type=int, default=50)
+    p_ma.add_argument("--snapshot-days", dest="snapshot_days", type=int, default=90, help="仅统计报告，不自动删除快照")
+
+    p_ev = sub.add_parser("events", help="查看结构化事件时间线（只读）")
+    ev_sub = p_ev.add_subparsers(dest="events_command", required=True)
+    p_el = ev_sub.add_parser("list", parents=[common], help="列出最近事件")
+    p_el.add_argument("--limit", type=int, default=100)
+    p_el.add_argument("--type", dest="event_type", default=None)
+
     p_bc = sub.add_parser("broadcast", parents=[common], help="向所有其他已注册 agent 广播消息")
     p_bc.add_argument("--agent", required=True)
     p_bc.add_argument("--subject", required=True)
@@ -265,7 +307,7 @@ def _actor_of(args):
 
 def _needs_auth(args) -> bool:
     cmd = args.command
-    if cmd in ("status", "sync", "lock", "doctor", "selftest", "onboard", "init", "inbox"):
+    if cmd in ("status", "sync", "lock", "doctor", "selftest", "onboard", "init", "inbox", "board", "events"):
         return False
     if cmd == "task" and args.task_command in ("list", "show", "next", "recover"):
         return False
@@ -340,26 +382,42 @@ def cmd_dispatch(args, collab: Collab) -> int:
     if cmd == "task":
         tc = args.task_command
         if tc == "create":
-            task = collab.task_create(
+            task = collab.create_flow(
                 args.agent, title=args.title, description=args.description, priority=args.priority,
                 related_files=args.related_files, locked_files=args.locked_files,
                 write_files=args.write_files, read_files=args.read_files, notes=args.notes,
                 next_action=args.next_action, task_id=args.task_id, depends_on=args.depends_on,
                 owner=args.owner, unassigned=args.unassigned, request_id=args.request_id,
+                after=getattr(args, "after", None),
+                consume_artifacts=getattr(args, "consume_artifacts", False),
+                inherit_reads=getattr(args, "inherit_reads", False),
             )
+            inherited = task.pop("inherited", None)
             idem = bool(task.get("_idempotent", False))
             archived = bool(task.get("_archived", False))
             if args.start and task.get("status") in ("pending", "waiting"):
                 # 创建后立即尝试 start；若失败由启动检查持久化 waiting 并返回 3/5
                 task = collab.task_start(args.agent, task["task_id"])
+                if task.get("status") == "in_progress":
+                    try:
+                        collab.create_start_snapshot(task, trigger="start")
+                    except Exception:
+                        pass
             if not as_json:
                 task.pop("_idempotent", None)
                 task.pop("_archived", None)
             if as_json:
+                if inherited is not None:
+                    task["inherited"] = inherited
                 _emit_json(task)
             else:
                 suffix = "（已归档幂等命中）" if archived else ""
                 print(f"{'已存在（幂等命中）' if idem else '已创建'}任务 {task['task_id']}: {task['title']}{suffix}")
+                if inherited and (inherited.get("added_read_files") or inherited.get("missing_artifacts")):
+                    if inherited["added_read_files"]:
+                        print(f"  继承读依赖: {', '.join(inherited['added_read_files'])}")
+                    for p in inherited.get("missing_artifacts") or []:
+                        print(f"  [警告] 上游登记产物当前不存在: {p}")
                 if args.start and task.get("status") == "in_progress":
                     print(f"任务 {task['task_id']} 已开始（in_progress）")
             return 0
@@ -389,6 +447,11 @@ def cmd_dispatch(args, collab: Collab) -> int:
                 args.agent, args.task_id, step=args.step, next_action=args.next_action,
                 force=args.force, allow_multi=getattr(args, "allow_multi", False),
             )
+            if task.get("status") == "in_progress":
+                try:
+                    collab.create_start_snapshot(task, trigger="start")
+                except Exception:
+                    pass
             if as_json:
                 _emit_json(task)
             else:
@@ -419,20 +482,38 @@ def cmd_dispatch(args, collab: Collab) -> int:
                 args.agent, args.task_id, force=args.force,
                 allow_multi=getattr(args, "allow_multi", False),
             )
+            if task.get("status") == "in_progress":
+                try:
+                    collab.create_start_snapshot(task, trigger="resume")
+                except Exception:
+                    pass
             if as_json:
                 _emit_json(task)
             else:
                 print(f"任务 {task['task_id']} 已恢复为 in_progress")
             return 0
         if tc == "complete":
-            task = collab.task_complete(args.agent, args.task_id, result=args.result, notify=args.notify, unblock=args.unblock)
+            task = collab.complete_flow(
+                args.agent, args.task_id, result=args.result, notify=args.notify,
+                unblock=args.unblock, artifacts=getattr(args, "artifacts", None),
+                handoff=bool(getattr(args, "handoff", False)),
+            )
             released = task.pop("_released", [])
             if as_json:
                 _emit_json(task)
             else:
+                warnings = task.pop("completion_warnings", []) or []
+                drift = task.pop("declaration_drift", None)
+                handoff_file = task.pop("handoff_file", None)
                 print(f"任务 {task['task_id']} 已完成（completed）")
                 if released:
                     print(f"已解除依赖等待并置为 pending: {', '.join(released)}")
+                if drift and drift.get("missing_artifacts"):
+                    print(f"[警告] 登记产物不存在: {', '.join(drift['missing_artifacts'])}")
+                for w in warnings:
+                    print(f"[警告] {w}")
+                if handoff_file:
+                    print(f"交接文件: {handoff_file}")
             return 0
         if tc == "fail":
             task = collab.task_fail(args.agent, args.task_id, args.reason, error=args.error)
@@ -507,6 +588,15 @@ def cmd_dispatch(args, collab: Collab) -> int:
                         print(f"  确认后执行: {item['required_command']}")
                 for lock in res["expired_locks"]:
                     print(f"[过期锁] {lock['name']}.lock holder={lock.get('holder')}（可执行 lock clean）")
+            return 0
+        if tc == "wait-next":
+            res = collab.wait_next(args.agent, timeout=args.timeout, interval=args.interval)
+            if as_json:
+                _emit_json(res)
+            else:
+                print(f"唤醒原因: {res['woke_up_reason']} action={res.get('action')} task={res.get('task_id') or '-'}")
+                if res.get("command"):
+                    print(f"  执行: {res['command']}")
             return 0
         if tc == "show":
             board = collab.read_board()
@@ -721,6 +811,76 @@ def cmd_dispatch(args, collab: Collab) -> int:
                 print(f"  {m['message_id']} from={m['from']} type={m['type']} subject={m['subject']}")
             for w in res["warnings"]:
                 print(f"[警告] {w}")
+        return 0
+
+    if cmd == "board":
+        if args.board_command == "render":
+            res = collab.board_render(output=getattr(args, "output", None))
+            if as_json:
+                _emit_json(res)
+            else:
+                print(
+                    f"看板已生成: {res['board_file']}（agents={res['agents']} "
+                    f"active={res['active_tasks']} blocked={res['blocked']} expired_locks={res['expired_locks']}）"
+                )
+        return 0
+
+    if cmd == "session":
+        if args.session_command == "close":
+            res = collab.session_close(
+                args.agent, force=args.force, handoff=args.handoff, reason=args.reason,
+            )
+            if as_json:
+                _emit_json(res)
+            else:
+                print(f"会话已收尾: {res['agent_id']} offline={res['offline']} forced={res['forced']}")
+                if res.get("released_tasks"):
+                    print(f"转 waiting(owner_offline): {', '.join(res['released_tasks'])}")
+                if res.get("handoff_file"):
+                    print(f"交接文件: {res['handoff_file']}")
+                for w in res.get("warnings") or []:
+                    print(f"[提示] {w}")
+        return 0
+
+    if cmd == "maintenance":
+        if args.maintenance_command == "auto":
+            res = collab.maintenance_auto(
+                agent=getattr(args, "agent", None), dry_run=not args.execute,
+                archive_before=getattr(args, "archive_before", None),
+                logs_days=args.logs_days, inbox_days=args.inbox_days,
+                errors_max=args.errors_max, snapshot_days=args.snapshot_days,
+            )
+            if as_json:
+                _emit_json(res)
+            else:
+                mode = "预览（未改动）" if res["dry_run"] else "已执行"
+                print(f"maintenance auto [{mode}]")
+                c = res.get("counts", {})
+                print(
+                    f"  过期锁={c.get('expired_locks', 0)} 可归档={c.get('archive_candidates', 0)} "
+                    f"旧日志={c.get('old_log_files', 0)} 旧已读消息={c.get('old_read_messages', 0)} "
+                    f"旧快照(仅报告)={c.get('old_snapshot_dirs_report_only', 0)}"
+                )
+                if res["dry_run"]:
+                    print("  确认执行: maintenance auto --execute --agent <id> [--archive-before YYYY-MM-DD]")
+                else:
+                    for op, detail in (res.get("results") or {}).items():
+                        print(f"  已执行 {op}: {json.dumps(detail, ensure_ascii=False)[:300]}")
+        return 0
+
+    if cmd == "events":
+        if args.events_command == "list":
+            res = collab.events_list(limit=args.limit, event_type=getattr(args, "event_type", None))
+            if as_json:
+                _emit_json(res)
+            else:
+                if not res["events"]:
+                    print("（暂无事件）")
+                for ev in res["events"]:
+                    print(
+                        f"{ev['timestamp']} {ev['event_type']} "
+                        f"agent={ev.get('agent_id') or '-'} task={ev.get('task_id') or '-'}"
+                    )
         return 0
 
     if cmd == "doctor":

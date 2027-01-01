@@ -10,6 +10,7 @@ from .tasks import TasksMixin
 from .messages import MessagesMixin
 from .maintenance import MaintenanceMixin
 from .automation import AutomationMixin
+from .flow import FlowMixin
 from .selftest import SelfTestMixin
 
 
@@ -20,6 +21,7 @@ class Collab(
     MessagesMixin,
     MaintenanceMixin,
     AutomationMixin,
+    FlowMixin,
     SelfTestMixin,
 ):
     """多 AI 协作的核心服务对象。"""

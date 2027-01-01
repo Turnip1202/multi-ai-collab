@@ -577,6 +577,152 @@ class SelfTestMixin:
                 assert p.returncode == 0, p.stderr
                 assert json.loads(p.stdout)["created"] is True
 
+            def t_flow_p1_p2():
+                c, _ = fresh("flow")
+
+                # --- P1: 快照 / 产物 / 漂移 / 交接 ---
+                up = c.task_create(
+                    "agent-A", "上游产物任务",
+                    write_files=["out/data.txt"], read_files=["in/source.txt"],
+                )
+                tid = up["task_id"]
+                c.task_start("agent-A", tid)
+                snap = c.create_start_snapshot(c.find_task(c.read_board(), tid), trigger="start")
+                assert snap["files"]["out/data.txt"]["exists"] is False
+
+                out_dir = c.workspace / "out"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "data.txt").write_text("v1", encoding="utf-8")
+
+                downstream = c.task_create(
+                    "agent-B", "下游消费任务", depends_on=[tid],
+                )
+                done = c.complete_flow(
+                    "agent-A", tid, result="生成 data.txt",
+                    artifacts=["out/data.txt", "out/missing.bin"], handoff=True,
+                )
+                assert done["status"] == "completed"
+                drift = done["declaration_drift"]
+                assert "out/data.txt" in drift["declared_write_changed"], drift
+                assert "out/missing.bin" in drift["missing_artifacts"]
+                assert any("missing.bin" in w for w in done["completion_warnings"])
+                assert done["handoff_file"] and (c.root / done["handoff_file"]).exists()
+
+                stored = c.find_task(c.read_board(), tid)
+                assert stored["artifacts"] and stored["drift_summary"]
+                assert stored["handoff_file"].endswith(".md")
+
+                # --- P1: create --after/--consume-artifacts ---
+                child = c.create_flow(
+                    "agent-B", "自动继承产物", after=[tid], consume_artifacts=True,
+                )
+                assert tid in child["depends_on"]
+                expected_read = c.canon_files(["out/data.txt"])[0]
+                assert expected_read in child["read_files"], child["read_files"]
+                assert child["inherited"]["consume_artifacts"] is True
+
+                # --- P1: wait-next 超时 ---
+                try:
+                    c.wait_next("agent-A", timeout=0.2, interval=0.05)
+                    raise AssertionError("无事件时 wait_next 应超时")
+                except WaitTimeoutError:
+                    pass
+
+                # --- P1: wait-next 被消息唤醒 ---
+                c.message_send("agent-B", "agent-A", subject="催一下", content="ok")
+                wake_msg = c.wait_next("agent-A", timeout=1.0, interval=0.05)
+                assert wake_msg["action"] == "read_inbox", wake_msg
+                mid = c.message_list("agent-A")[0]["message_id"]
+                c.message_read("agent-A", mid)
+
+                # --- P1: wait-next 被可启动任务唤醒 ---
+                ready = c.task_create("agent-A", "可直接开始")
+                wake_start = c.wait_next("agent-A", timeout=1.0, interval=0.05)
+                assert wake_start["action"] in ("start", "claim_or_start"), wake_start
+
+                # --- P1: board render ---
+                br = c.board_render()
+                board_md = c.workspace / br["board_file"]
+                assert board_md.exists() and "协作看板" in board_md.read_text(encoding="utf-8")
+
+                # --- P2: session close 保护与强制收尾 ---
+                run_task = c.task_create("agent-A", "还在跑")
+                c.task_start("agent-A", run_task["task_id"])
+                try:
+                    c.session_close("agent-A")
+                    raise AssertionError("有 in_progress 时普通 close 应拒绝")
+                except ProtocolError:
+                    pass
+                closed = c.session_close("agent-A", force=True, handoff=True, reason="下班")
+                assert closed["offline"] is True and closed["forced"] is True
+                assert run_task["task_id"] in closed["released_tasks"]
+                after = c.find_task(c.read_board(), run_task["task_id"])
+                assert after["status"] == "waiting" and after["wait_kind"] == "owner_offline"
+                assert closed["handoff_file"] and (c.root / closed["handoff_file"]).exists()
+
+                # --- P2: maintenance auto 预览 + 执行 ---
+                log = c.logs_dir / "old.log"
+                log.parent.mkdir(parents=True, exist_ok=True)
+                log.write_text("x", encoding="utf-8")
+                old_ts = time.time() - 40 * 86400
+                os.utime(log, (old_ts, old_ts))
+
+                plan = c.maintenance_auto(dry_run=True, logs_days=30)
+                assert plan["executed"] is False and plan["counts"]["old_log_files"] >= 1
+                executed = c.maintenance_auto(agent="agent-A", dry_run=False, logs_days=30)
+                assert executed["executed"] is True and "prune" in executed["results"]
+                assert not log.exists()
+
+                ev = c.events_list(limit=50)
+                types = {e["event_type"] for e in ev["events"]}
+                assert {"task_completed", "session_closed", "maintenance_executed"} <= types, types
+
+            def t_flow_cli():
+                c, tokens = fresh("flowcli")
+                import subprocess
+                script = str(_cli_entry_path())
+                tok = tokens.get("agent-A")
+
+                def run(*args):
+                    cmd = [sys.executable, script, "--dir", str(c.root), "--json", *args]
+                    if tok:
+                        cmd += ["--token", tok]
+                    return subprocess.run(
+                        cmd, capture_output=True, text=True, encoding="utf-8",
+                        errors="replace", timeout=30,
+                    )
+
+                p = run("task", "create", "--agent", "agent-A", "--title", "CLI产物",
+                        "--write-files", "cli.txt")
+                assert p.returncode == 0, p.stderr
+                tid = json.loads(p.stdout)["task_id"]
+
+                p = run("task", "start", "--agent", "agent-A", "--task", tid)
+                assert p.returncode == 0, p.stderr
+                (c.workspace / "cli.txt").write_text("hello", encoding="utf-8")
+
+                p = run("task", "complete", "--agent", "agent-A", "--task", tid,
+                        "--result", "ok", "--artifacts", "cli.txt", "--handoff")
+                assert p.returncode == 0, p.stderr
+                done = json.loads(p.stdout)
+                assert done["handoff_file"] and done["artifacts"][0]["exists"] is True
+
+                p = run("board", "render")
+                assert p.returncode == 0, p.stderr
+                assert json.loads(p.stdout)["active_tasks"] == 0
+
+                p = run("maintenance", "auto")
+                assert p.returncode == 0, p.stderr
+                assert json.loads(p.stdout)["dry_run"] is True
+
+                p = run("events", "list")
+                assert p.returncode == 0, p.stderr
+                assert any(e["event_type"] == "task_completed" for e in json.loads(p.stdout)["events"])
+
+                p = run("session", "close", "--agent", "agent-A", "--force")
+                assert p.returncode == 0, p.stderr
+                assert json.loads(p.stdout)["offline"] is True
+
             for name, fn in (
                 ("init_atomic_session_id", t_init_atomic),
                 ("task_idempotent", t_idempotent),
@@ -605,6 +751,8 @@ class SelfTestMixin:
                 ("deployed_entry_from_subdir", t_deployed_entry_from_subdir),
                 ("automation_p0_queries", t_automation_p0),
                 ("automation_p0_cli", t_automation_cli),
+                ("flow_p1_p2_library", t_flow_p1_p2),
+                ("flow_p1_p2_cli", t_flow_cli),
             ):
                 check(name, fn)
         return {
