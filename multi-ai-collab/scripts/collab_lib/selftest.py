@@ -828,6 +828,19 @@ class SelfTestMixin:
                     })
                     assert st == 200 and started["data"]["status"] == "in_progress", started
 
+                    st, progress = req("POST", "/api/action", {
+                        "agent": "agent-A", "action": "task_progress",
+                        "payload": {"taskId": tid, "progress": 42,
+                                    "step": "处理中", "nextAction": "继续写结果"},
+                    })
+                    assert st == 200 and progress["data"]["progress"] == 42, progress
+
+                    st, hb = req("POST", "/api/action", {
+                        "agent": "agent-A", "action": "agent_heartbeat",
+                        "payload": {"status": "working", "step": "处理中"},
+                    })
+                    assert st == 200 and hb["data"]["status"] == "working", hb
+
                     (c.workspace / "web.txt").write_text("hi", encoding="utf-8")
                     st, done = req("POST", "/api/action", {
                         "agent": "agent-A", "action": "task_complete",
@@ -837,6 +850,13 @@ class SelfTestMixin:
                     assert st == 200 and done["data"]["status"] == "completed", done
                     assert done["data"]["artifacts"][0]["exists"] is True
                     assert done["data"]["handoff_file"]
+
+                    st, reopened = req("POST", "/api/action", {
+                        "agent": "agent-A", "action": "task_reopen",
+                        "payload": {"taskId": tid, "reason": "Web 回归验证重开"},
+                    })
+                    assert st == 200 and reopened["data"]["status"] == "pending", reopened
+                    assert reopened["data"]["progress"] == 0
 
                     # 消息 + 收件箱
                     st, sent = req("POST", "/api/action", {

@@ -160,6 +160,41 @@ def _h_task_wait(c, a, p):
     )
 
 
+def _h_task_progress(c, a, p):
+    progress = p.get("progress")
+    if progress is not None and str(progress).strip() != "":
+        try:
+            progress = int(progress)
+        except (TypeError, ValueError):
+            raise ProtocolError("progress 必须是 0-100 的整数")
+    else:
+        progress = None
+    return c.task_progress(
+        a, _require(p, "taskId"),
+        progress=progress,
+        step=p.get("step") or None,
+        next_action=p.get("nextAction") or None,
+        notes=p.get("notes") or None,
+        write_files=_as_list(p.get("writeFiles")),
+        read_files=_as_list(p.get("readFiles")),
+    )
+
+
+def _h_task_reopen(c, a, p):
+    return c.task_reopen(a, _require(p, "taskId"), reason=p.get("reason"))
+
+
+def _h_agent_heartbeat(c, a, p):
+    return c.agent_heartbeat(
+        a,
+        status=p.get("status") or None,
+        step=p.get("step") or None,
+        task_id=p.get("taskId") or None,
+        files=_as_list(p.get("files")),
+        next_action=p.get("nextAction") or None,
+    )
+
+
 def _h_message_send(c, a, p):
     return c.message_send(
         a, _require(p, "to"),
@@ -195,6 +230,9 @@ ACTION_HANDLERS = {
     "task_fail": _h_task_fail,
     "task_cancel": _h_task_cancel,
     "task_wait": _h_task_wait,
+    "task_progress": _h_task_progress,
+    "task_reopen": _h_task_reopen,
+    "agent_heartbeat": _h_agent_heartbeat,
     "message_send": _h_message_send,
     "message_read": _h_message_read,
     "session_close": _h_session_close,
