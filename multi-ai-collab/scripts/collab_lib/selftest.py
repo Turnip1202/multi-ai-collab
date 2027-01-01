@@ -495,6 +495,48 @@ class SelfTestMixin:
                 assert p.returncode == 0, p.stderr
                 assert json.loads(p.stdout).get("root") == str(c.root)
 
+            def t_deploy_to_project_root():
+                import subprocess
+                import shutil
+                import os
+
+                scripts_src = Path(__file__).resolve().parent.parent
+                with tempfile.TemporaryDirectory(prefix="collab-deploy-") as td:
+                    proj = Path(td) / "project"
+                    proj.mkdir()
+                    shutil.copy2(scripts_src / "collab.py", proj / "collab.py")
+                    shutil.copytree(
+                        scripts_src / "collab_lib", proj / "collab_lib",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+                    )
+                    # Web 静态资源等包内数据必须随 collab_lib 一起复制
+                    assert (proj / "collab_lib" / "static" / "index.html").exists()
+
+                    env = {k: v for k, v in os.environ.items() if k != "AI_COLLAB_DIR"}
+
+                    def run(*args, cwd=None, script="collab.py"):
+                        return subprocess.run(
+                            [sys.executable, script, *args],
+                            cwd=str(cwd or proj),
+                            capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", timeout=30, env=env,
+                        )
+
+                    p = run("init", "--agent", "ai-1")
+                    assert p.returncode == 0, p.stderr
+                    board = proj / BOARD_DIR_NAME
+                    assert (board / "task-board.json").exists(), "board 应落在项目根"
+
+                    p2 = run("--json", "status")
+                    assert p2.returncode == 0, p2.stderr
+                    assert Path(json.loads(p2.stdout)["root"]).resolve() == board.resolve()
+
+                    sub = proj / "src"
+                    sub.mkdir()
+                    p3 = run("--json", "status", cwd=sub, script=str(proj / "collab.py"))
+                    assert p3.returncode == 0, p3.stderr
+                    assert Path(json.loads(p3.stdout)["root"]).resolve() == board.resolve()
+
             def t_automation_p0():
                 c, _ = fresh("auto")
                 lst = c.agent_list()
@@ -857,6 +899,7 @@ class SelfTestMixin:
                 ("upward_board_guard", t_upward_guard),
                 ("cli_smoke_json_onboard", t_cli_smoke),
                 ("deployed_entry_from_subdir", t_deployed_entry_from_subdir),
+                ("deploy_copy_to_project_root", t_deploy_to_project_root),
                 ("automation_p0_queries", t_automation_p0),
                 ("automation_p0_cli", t_automation_cli),
                 ("flow_p1_p2_library", t_flow_p1_p2),

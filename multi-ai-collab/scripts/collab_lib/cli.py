@@ -297,6 +297,37 @@ def default_root() -> Path:
         return script_candidate
     return cwd_candidate
 
+
+def _is_within(path: Path, base: Path) -> bool:
+    try:
+        path.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
+def warn_if_skill_source_board(root: Path):
+    """未显式指定数据目录、却要在技能母版目录内落 board 时提示部署到项目根。"""
+    if os.environ.get("AI_COLLAB_DIR"):
+        return
+    try:
+        pkg = package_parent_dir().resolve()
+        skill_root = pkg.parent.resolve()
+        is_skill_layout = (
+            pkg.name.lower() == "scripts"
+            and (skill_root / "SKILL.md").exists()
+            and (skill_root / "references").is_dir()
+        )
+        if is_skill_layout and _is_within(root.resolve(), skill_root):
+            print(
+                "[警告] 协作目录位于技能安装/源码目录内，任务板、日志与凭证会污染技能母版。\n"
+                "       建议把 collab.py 与 collab_lib/ 复制到目标项目根，改运行项目内副本；\n"
+                "       或用 --dir <独立数据目录> / AI_COLLAB_DIR 指定位置。详见 SKILL.md「部署到项目根」。",
+                file=sys.stderr,
+            )
+    except OSError:
+        pass
+
 def _setup_stdio():
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -932,6 +963,7 @@ def main(argv=None) -> int:
             cwd_board = (Path.cwd() / BOARD_DIR_NAME).resolve()
             if collab.root != cwd_board:
                 print(f"[信息] 使用协作目录: {collab.root}（当前目录: {Path.cwd()}）", file=sys.stderr)
+            warn_if_skill_source_board(collab.root)
         if _needs_auth(args):
             actor = _actor_of(args)
             if actor:
